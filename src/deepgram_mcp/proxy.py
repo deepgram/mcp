@@ -57,9 +57,8 @@ async def run_proxy(
             @local.call_tool()
             async def handle_call_tool(
                 name: str, arguments: dict[str, Any] | None
-            ) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
-                result = await remote.call_tool(name, arguments or {})
-                return result.content  # type: ignore[return-value]
+            ) -> types.CallToolResult:
+                return await remote.call_tool(name, arguments or {})
 
             init_options = InitializationOptions(
                 server_name="deepgram-mcp",
