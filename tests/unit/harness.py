@@ -1,10 +1,10 @@
 """Run the real proxy against a stand-in for Deepgram's remote server.
 
-Nothing from the MCP SDK is mocked here. The only things replaced are the two
-transports that leave the process: the HTTP connection to the remote server
-(served in memory by ``FakeRemote``) and, for stdio, the process's own stdin
-and stdout. Everything between them is the code that runs in production, so a
-change in the SDK that breaks the proxy breaks these tests too.
+Nothing from the MCP SDK is mocked here. The only things replaced are the HTTP
+connection to the remote server (served in memory by ``FakeRemote``) and, for
+stdio, the process's own stdin and stdout. Everything between them is the code
+that runs in production, so a change in the SDK that breaks the proxy breaks
+these tests too.
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ from unittest.mock import patch
 
 import anyio
 import mcp.types as types
+import uvicorn
 from mcp.client.session import ClientSession
+from mcp.client.sse import sse_client
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
@@ -149,3 +151,51 @@ async def proxy_over_stdio(
                     await handshake(session, era)
                     yield session
                 tg.cancel_scope.cancel()
+
+
+@asynccontextmanager
+async def proxy_over_sse(
+    remote: FakeRemote, *, era: str = "legacy", api_key: str = "test-key"
+) -> AsyncIterator[ClientSession]:
+    """Run the proxy's SSE server on a loopback port and yield a client session.
+
+    This starts the real uvicorn server, because an SSE response cannot be
+    streamed through an in-process ASGI transport. It binds port 0 on
+    127.0.0.1 and reads back the port the OS assigned.
+    """
+    servers: list[uvicorn.Server] = []
+
+    class RecordingServer(uvicorn.Server):
+        def __init__(self, config: uvicorn.Config) -> None:
+            super().__init__(config)
+            servers.append(self)
+
+    with (
+        patch("mcp.client.streamable_http.streamable_http_client", remote.connect),
+        patch("uvicorn.Server", RecordingServer),
+        anyio.fail_after(TIMEOUT),
+    ):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                partial(
+                    run_proxy,
+                    transport="sse",
+                    host="127.0.0.1",
+                    port=0,
+                    api_key=api_key,
+                    base_url="https://remote.invalid",
+                    debug=False,
+                )
+            )
+            while not (servers and servers[0].started):
+                await anyio.sleep(0.01)
+            port = servers[0].servers[0].sockets[0].getsockname()[1]
+            try:
+                async with (
+                    sse_client(f"http://127.0.0.1:{port}/sse") as (read, write),
+                    ClientSession(read, write) as session,
+                ):
+                    await handshake(session, era)
+                    yield session
+            finally:
+                servers[0].should_exit = True

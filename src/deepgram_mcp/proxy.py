@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import sys
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from starlette.types import ASGIApp, Receive, Scope, Send
 
 DEFAULT_BASE_URL = "https://api.dx.deepgram.com"
 
@@ -104,6 +107,21 @@ async def run_proxy(
             await _run_sse_server(local, init_options, host, port)
 
 
+class _RawAsgiEndpoint:
+    """Adapts an ASGI callable so that Starlette's ``Route`` serves it as one.
+
+    ``Route`` wraps plain functions and bound methods as ``request -> response``
+    handlers. The two SSE endpoints need the raw ASGI triple instead, and
+    ``Route`` only passes that through to an endpoint that is neither.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._app(scope, receive, send)
+
+
 async def _run_sse_server(
     server: Any,
     init_options: Any,
@@ -118,19 +136,16 @@ async def _run_sse_server(
 
     sse = SseServerTransport("/messages")
 
-    async def handle_sse(request: Any) -> None:
-        async with sse.connect_sse(request.scope, request.receive, request.send) as (
-            read,
-            write,
-        ):
+    async def handle_sse(scope: Scope, receive: Receive, send: Send) -> None:
+        async with sse.connect_sse(scope, receive, send) as (read, write):
             await server.run(read, write, init_options)
 
     app = Starlette(
         routes=[
-            Route("/sse", endpoint=handle_sse),
+            Route("/sse", endpoint=_RawAsgiEndpoint(handle_sse), methods=["GET"]),
             Route(
                 "/messages",
-                endpoint=sse.handle_post_message,
+                endpoint=_RawAsgiEndpoint(sse.handle_post_message),
                 methods=["POST"],
             ),
         ]

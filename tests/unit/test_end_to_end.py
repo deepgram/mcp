@@ -11,7 +11,7 @@ from importlib.metadata import version
 import mcp.types as types
 import pytest
 
-from .harness import FakeRemote, proxy_over_stdio
+from .harness import FakeRemote, proxy_over_sse, proxy_over_stdio
 
 ERAS = ["legacy", "modern"]
 
@@ -84,3 +84,28 @@ class TestProxyOverStdio:
         assert len(result.content) == 1
         assert isinstance(result.content[0], types.TextContent)
         assert "remote rejected the call" in result.content[0].text
+
+
+@pytest.mark.parametrize("era", ERAS)
+class TestProxyOverSse:
+    async def test_reports_package_name_and_version(
+        self, remote: FakeRemote, era: str
+    ) -> None:
+        async with proxy_over_sse(remote, era=era) as session:
+            server_info = session.server_info
+        assert server_info is not None
+        assert server_info.name == "deepgram-mcp"
+        assert server_info.version == version("deepgram-mcp")
+
+    async def test_lists_the_remote_tools(self, remote: FakeRemote, era: str) -> None:
+        async with proxy_over_sse(remote, era=era) as session:
+            listed = (await session.list_tools()).tools
+        assert [tool.name for tool in listed] == [tool.name for tool in remote.tools]
+
+    async def test_forwards_tool_calls(self, remote: FakeRemote, era: str) -> None:
+        async with proxy_over_sse(remote, era=era) as session:
+            result = await session.call_tool("search_docs", {"query": "nova-3"})
+        assert remote.calls == [("search_docs", {"query": "nova-3"})]
+        assert result.content == [
+            types.TextContent(type="text", text="results for nova-3")
+        ]
