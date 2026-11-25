@@ -66,11 +66,23 @@ class TestProxyOverStdio:
             types.TextContent(type="text", text="results for nova-3")
         ]
 
-    async def test_forwards_content_of_a_remote_tool_error(
+    async def test_forwards_structured_content(
+        self, remote: FakeRemote, era: str
+    ) -> None:
+        async with proxy_over_stdio(remote, era=era) as session:
+            result = await session.call_tool("search_docs", {"query": "nova-3"})
+        assert result.structured_content == {
+            "results": [
+                {"source_url": "https://example.test", "content": "results for nova-3"}
+            ]
+        }
+
+    async def test_forwards_a_remote_tool_error_as_an_error(
         self, remote: FakeRemote, era: str
     ) -> None:
         async with proxy_over_stdio(remote, era=era) as session:
             result = await session.call_tool("always_fails", {})
+        assert result.is_error is True
         assert result.content == [
             types.TextContent(type="text", text="remote tool error")
         ]

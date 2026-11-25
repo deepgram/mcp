@@ -29,6 +29,9 @@ from deepgram_mcp.proxy import run_proxy
 # Fail instead of hanging the test run if a server never answers.
 TIMEOUT = 20.0
 
+# Shaped like the real remote's only tool, search_deepgram_knowledge_sources,
+# which declares an output schema. A client rejects the result of such a tool
+# when its structured content is missing.
 SEARCH_TOOL = types.Tool(
     name="search_docs",
     description="Search Deepgram's documentation.",
@@ -36,6 +39,21 @@ SEARCH_TOOL = types.Tool(
         "type": "object",
         "properties": {"query": {"type": "string"}},
         "required": ["query"],
+    },
+    output_schema={
+        "type": "object",
+        "properties": {
+            "results": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source_url": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            }
+        },
     },
 )
 FAILING_TOOL = types.Tool(
@@ -75,10 +93,12 @@ class FakeRemote:
                 content=[types.TextContent(type="text", text="remote tool error")],
                 is_error=True,
             )
+        text = f"results for {arguments['query']}"
         return types.CallToolResult(
-            content=[
-                types.TextContent(type="text", text=f"results for {arguments['query']}")
-            ]
+            content=[types.TextContent(type="text", text=text)],
+            structured_content={
+                "results": [{"source_url": "https://example.test", "content": text}]
+            },
         )
 
     @asynccontextmanager

@@ -78,17 +78,18 @@ async def run_proxy(
         async def handle_call_tool(
             ctx: Any, params: types.CallToolRequestParams
         ) -> types.CallToolResult:
-            # Only the content blocks are forwarded, and a failed call is
-            # reported as a tool error rather than a protocol error. Both match
-            # what this proxy did on MCP SDK 1.x.
+            # The remote's result is returned unchanged. Dropping its
+            # structuredContent breaks every tool that declares an outputSchema,
+            # and dropping isError turns the remote's tool errors into successes.
+            # A call the remote rejects outright is reported as a tool error
+            # rather than a protocol error, as it was on MCP SDK 1.x.
             try:
-                result = await remote.call_tool(params.name, params.arguments or {})
+                return await remote.call_tool(params.name, params.arguments or {})
             except Exception as exc:
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=str(exc))],
                     is_error=True,
                 )
-            return types.CallToolResult(content=result.content)
 
         # Create local server that proxies everything to the remote
         local: Server[Any] = Server(
