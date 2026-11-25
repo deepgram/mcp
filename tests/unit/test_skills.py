@@ -123,6 +123,11 @@ class TestBundle:
         assert served == bundled_files()
         assert sorted(skill.uri for skill in catalog.skills) == skill_uris()
 
+    def test_catalog_serves_the_files_the_sync_script_recorded(self) -> None:
+        source = json.loads((BUNDLE_DIR / "SOURCE.json").read_text())
+        served = [file.uri for file in SkillCatalog.bundled().files]
+        assert sorted(served) == sorted(f"skill://{path}" for path in source["files"])
+
     def test_skill_names_follow_the_agent_skills_naming_rules(self) -> None:
         """1-64 characters, lowercase letters, digits and single hyphens."""
         names = [skill.frontmatter["name"] for skill in SkillCatalog.bundled().skills]
@@ -212,6 +217,89 @@ class TestCatalogLoading:
         (skill,) = SkillCatalog.load(tmp_path).skills
         assert skill.frontmatter == {"name": "a", "description": "One two.\n"}
 
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            # Strings under YAML 1.2. PyYAML alone, which follows YAML 1.1, reads
+            # these as booleans, a base-60 number and a date.
+            ("yes", "yes"),
+            ("NO", "NO"),
+            ("on", "on"),
+            ("off", "off"),
+            ("12:30:00", "12:30:00"),
+            ("2026-01-01", "2026-01-01"),
+            ("1_000", "1_000"),
+            ("0b101", "0b101"),
+            ("1.8.0", "1.8.0"),
+            # Numbers, booleans and null under YAML 1.2.
+            ("0755", 755),
+            ("08", 8),
+            ("0o755", 493),
+            ("0x1F", 31),
+            ("-12", -12),
+            ("1e3", 1000.0),
+            ("1.10", 1.1),
+            (".5", 0.5),
+            ("true", True),
+            ("FALSE", False),
+            ("tRUE", "tRUE"),
+            ("~", None),
+            ("Null", None),
+            ("[a, 1, yes, true]", ["a", 1, "yes", True]),
+            ("{a: 1, b: no}", {"a": 1, "b": "no"}),
+        ],
+    )
+    def test_frontmatter_values_are_read_as_yaml_1_2(
+        self, tmp_path: Path, value: str, expected: object
+    ) -> None:
+        """A host compares its own parse with the entry and refuses a mismatch.
+
+        The expected values are what the JavaScript ``yaml`` library, which the
+        MCP conformance suite uses, gives for the same text.
+        """
+        self.write(
+            tmp_path,
+            {"a/SKILL.md": f"---\nname: a\ndescription: b\nextra: {value}\n---\n"},
+        )
+        (skill,) = SkillCatalog.load(tmp_path).skills
+        assert skill.frontmatter["extra"] == expected
+        assert type(skill.frontmatter["extra"]) is type(expected)
+
+    def test_a_boolean_looking_key_stays_a_string(self, tmp_path: Path) -> None:
+        self.write(
+            tmp_path,
+            {"a/SKILL.md": "---\nname: a\ndescription: b\non: push\n---\n"},
+        )
+        (skill,) = SkillCatalog.load(tmp_path).skills
+        assert skill.frontmatter == {"name": "a", "description": "b", "on": "push"}
+
+    def test_serves_only_the_listed_files(self, tmp_path: Path) -> None:
+        """Files that appear in an installed copy are not part of the skill."""
+        self.write(
+            tmp_path,
+            {
+                "a/SKILL.md": "---\nname: a\ndescription: b\n---\n",
+                "a/scripts/run.py": "print('hi')\n",
+                "a/scripts/__pycache__/run.cpython-312.pyc": b"\x00compiled",
+                "a/.DS_Store": b"\x00",
+                "stray/notes.md": "not a skill",
+                "SOURCE.json": "{}",
+            },
+        )
+        catalog = SkillCatalog.load(tmp_path, only=["a/SKILL.md", "a/scripts/run.py"])
+        assert [file.uri for file in catalog.files] == [
+            "skill://a/SKILL.md",
+            "skill://a/scripts/run.py",
+        ]
+
+    @pytest.mark.parametrize("listed", ["a/gone.md", "a", "b/SKILL.md"])
+    def test_rejects_a_listed_file_that_is_missing(
+        self, tmp_path: Path, listed: str
+    ) -> None:
+        self.write(tmp_path, {"a/SKILL.md": "---\nname: a\ndescription: b\n---\n"})
+        with pytest.raises(ValueError, match="is missing"):
+            SkillCatalog.load(tmp_path, only=["a/SKILL.md", listed])
+
     def test_digest_and_size_cover_the_raw_bytes(self, tmp_path: Path) -> None:
         body = "---\nname: a\ndescription: b\n---\nCafé ☕\r\n"
         self.write(tmp_path, {"a/SKILL.md": body})
@@ -259,8 +347,20 @@ class TestCatalogLoading:
                 "does not match the name in its frontmatter",
             ),
             (
-                {"a/SKILL.md": "---\nname: a\ndescription: b\nwhen: 2026-01-01\n---\n"},
+                {"a/SKILL.md": "---\nname: a\ndescription: b\nname: a\n---\n"},
+                "key 'name' is duplicated",
+            ),
+            (
+                {"a/SKILL.md": "---\nname: a\ndescription: b\n1: x\n---\n"},
+                "key 1 is not a string",
+            ),
+            (
+                {"a/SKILL.md": "---\nname: a\ndescription: b\nmax: .inf\n---\n"},
                 "not JSON",
+            ),
+            (
+                {"a/SKILL.md": "---\nname: a\ndescription: [b\n---\n"},
+                "frontmatter is not valid",
             ),
         ],
     )
@@ -431,7 +531,9 @@ class TestSkillsOverStdio:
                 await request(session, "resources/read", uri=uri)
         assert error.value.code == INVALID_PARAMS
 
-    @pytest.mark.parametrize("method", ["skills/list", "resources/list"])
+    @pytest.mark.parametrize(
+        "method", ["skills/list", "resources/list", "resources/templates/list"]
+    )
     async def test_list_rejects_a_cursor_it_never_issued(
         self, remote: FakeRemote, era: str, method: str
     ) -> None:
@@ -454,6 +556,14 @@ class TestSkillsOverStdio:
             assert skill_md.name == skill["frontmatter"]["name"]
             assert skill_md.description == skill["frontmatter"]["description"]
             assert skill_md.mime_type == "text/markdown"
+
+    async def test_there_are_no_resource_templates(
+        self, remote: FakeRemote, era: str
+    ) -> None:
+        """A client that sees the resources capability may ask for templates."""
+        async with proxy_over_stdio(remote, era=era) as session:
+            result = await request(session, "resources/templates/list")
+        assert result["resourceTemplates"] == []
 
     async def test_tools_are_still_proxied(self, remote: FakeRemote, era: str) -> None:
         async with proxy_over_stdio(remote, era=era) as session:

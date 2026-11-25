@@ -16,7 +16,7 @@ Most MCP servers ship tools as hardcoded Python. When the provider adds a new to
 
 The skills are served with the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) (`io.modelcontextprotocol/skills`), which is in beta. A client that supports the extension discovers them with `skills/list` and `skills/get`, and reads each file with `resources/read` under a `skill://` URI, for example `skill://speech-to-text/SKILL.md`. Each skill's entry lists all of its files with a SHA-256 digest and a size, so the client can verify what it reads. A client that does not support the extension sees the same files as ordinary MCP resources.
 
-Unlike the tools, the skills are not fetched at runtime. A copy ships inside the package and is served from disk, so the skills work offline and change only when you upgrade `deepgram-mcp`. The server still needs a Deepgram API key to start.
+Unlike the tools, the skills are not fetched at runtime. A copy ships inside the package and is read from it when the server starts, so serving them makes no network requests and they change only when you upgrade `deepgram-mcp`. The server itself still has to connect to Deepgram with a valid API key before it serves anything, so the skills are not available without a key or a connection.
 
 The extension is specified for MCP protocol revision 2026-07-28, and the server declares it to clients that connect with that revision. Both transports answer the skills methods. Use `stdio` for skills: the `sse` transport predates that revision, so a client that supports skills may not look for them there.
 

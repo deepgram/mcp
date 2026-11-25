@@ -25,6 +25,7 @@ import hashlib
 import json
 import mimetypes
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib import resources
 from typing import TYPE_CHECKING, Any, Literal
@@ -52,6 +53,10 @@ CACHE_TTL_MS = 300_000
 CACHE_SCOPE: Literal["public", "private"] = "public"
 
 INVALID_PARAMS = -32602
+
+# Written next to the bundled skills by scripts/sync_skills.py. It lists every
+# file that was copied from deepgram/skills.
+SOURCE_FILE = "SOURCE.json"
 
 # The frontmatter block, including the line break that ends its last line. A
 # block scalar on the last line (`description: >`) only keeps its final newline
@@ -122,22 +127,45 @@ class SkillCatalog:
 
     @classmethod
     def bundled(cls) -> SkillCatalog:
-        """Load the skills that ship inside this package."""
-        return cls.load(resources.files("deepgram_mcp") / "bundled_skills")
+        """Load the skills that ship inside this package.
+
+        Only the files recorded in SOURCE.json are served. Anything else found
+        in the installed directory is not part of deepgram/skills: pip, for
+        one, writes a ``__pycache__`` next to any Python file it installs.
+        """
+        root = resources.files("deepgram_mcp") / "bundled_skills"
+        source = json.loads((root / SOURCE_FILE).read_text(encoding="utf-8"))
+        return cls.load(root, only=source["files"])
 
     @classmethod
-    def load(cls, root: Traversable) -> SkillCatalog:
-        """Load every skill directory directly under ``root``.
+    def load(cls, root: Traversable, only: Iterable[str] | None = None) -> SkillCatalog:
+        """Load the skills under ``root``, one per directory.
+
+        Args:
+            root: The directory that holds the skill directories.
+            only: The files to serve, as ``<skill>/<path>`` with ``/``
+                separators. When given, exactly these files are read and any
+                other file under ``root`` is ignored. When omitted, every file
+                in every directory under ``root`` is served.
 
         Raises:
             ValueError: A skill breaks a rule of the specification, for example
-                its directory name differs from the name in its frontmatter.
+                its directory name differs from the name in its frontmatter, or
+                a file named in ``only`` does not exist.
         """
-        directories = sorted(
-            (entry for entry in root.iterdir() if entry.is_dir()),
-            key=lambda entry: entry.name,
-        )
-        return cls([_load_skill(directory) for directory in directories])
+        by_skill: dict[str, list[tuple[str, Traversable]]] = {}
+        if only is None:
+            for directory in root.iterdir():
+                if directory.is_dir():
+                    by_skill[directory.name] = _walk(directory, "")
+        else:
+            for listed in only:
+                skill_name, _, path = listed.partition("/")
+                entry = root.joinpath(*listed.split("/"))
+                if not path or not entry.is_file():
+                    raise ValueError(f"Skill file {listed!r} is missing")
+                by_skill.setdefault(skill_name, []).append((path, entry))
+        return cls([_load_skill(name, by_skill[name]) for name in sorted(by_skill)])
 
     def get_skill(self, uri: str) -> Skill | None:
         return self._skills.get(uri)
@@ -150,9 +178,8 @@ class SkillCatalog:
         return list(self._files.values())
 
 
-def _load_skill(directory: Traversable) -> Skill:
-    name = directory.name
-    paths = sorted(_walk(directory, ""), key=lambda item: (item[0] != "SKILL.md", item))
+def _load_skill(name: str, found: list[tuple[str, Traversable]]) -> Skill:
+    paths = sorted(found, key=lambda item: (item[0] != "SKILL.md", item[0]))
     if not paths or paths[0][0] != "SKILL.md":
         raise ValueError(f"Skill {name!r} has no SKILL.md")
 
@@ -202,23 +229,100 @@ def _mime_type(path: str) -> str:
     return mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
+class _FrontmatterLoader(yaml.SafeLoader):
+    """Reads frontmatter the way a YAML 1.2 parser does.
+
+    PyYAML implements YAML 1.1, where ``yes``, ``NO`` and ``on`` are booleans,
+    ``0755`` is octal, ``12:30:00`` is a number and ``2026-01-01`` is a date.
+    The parsers hosts use follow YAML 1.2, where all of those are strings or
+    plain decimals. A host parses the SKILL.md it reads and compares the result
+    with the entry field by field, and refuses the skill on any difference, so
+    the entry has to be what a YAML 1.2 parser gives.
+
+    This loader replaces PyYAML's rules for plain scalars with those of the
+    YAML 1.2 core schema. It also refuses duplicate keys, which YAML 1.2 parsers
+    reject, and keys that are not strings, which JSON cannot carry.
+    """
+
+    # Start from no rules; the ones below are added to this class only.
+    yaml_implicit_resolvers: dict[Any, Any] = {}
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> Any:
+        seen: set[str] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if not isinstance(key, str):
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"key {key!r} is not a string", key_node.start_mark
+                )
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"key {key!r} is duplicated", key_node.start_mark
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
+def _construct_int(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> int:
+    value = loader.construct_scalar(node)
+    if value.startswith("0o"):
+        return int(value[2:], 8)
+    if value.startswith("0x"):
+        return int(value[2:], 16)
+    return int(value)
+
+
+def _construct_float(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> float:
+    value = loader.construct_scalar(node).lower()
+    if value.endswith(".nan"):
+        return float("nan")
+    if value.endswith(".inf"):
+        return float("-inf") if value.startswith("-") else float("inf")
+    return float(value)
+
+
+for _tag, _pattern in (
+    ("null", r"^(?:~|null|Null|NULL|)$"),
+    ("bool", r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    ("int", r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$"),
+    (
+        "float",
+        r"^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
+        r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$",
+    ),
+):
+    _FrontmatterLoader.add_implicit_resolver(
+        f"tag:yaml.org,2002:{_tag}", re.compile(_pattern), None
+    )
+_FrontmatterLoader.add_constructor("tag:yaml.org,2002:int", _construct_int)
+_FrontmatterLoader.add_constructor("tag:yaml.org,2002:float", _construct_float)
+
+
 def _parse_frontmatter(name: str, skill_md: SkillFile) -> dict[str, Any]:
     """Parse the YAML frontmatter of a SKILL.md into a JSON object."""
     text = skill_md.text
     match = _FRONTMATTER.match(text) if text is not None else None
     if match is None:
         raise ValueError(f"Skill {name!r}: SKILL.md does not start with frontmatter")
-    frontmatter = yaml.safe_load(match.group(1))
+    try:
+        # _FrontmatterLoader is a SafeLoader: it builds plain data only.
+        frontmatter = yaml.load(match.group(1), Loader=_FrontmatterLoader)
+    except yaml.YAMLError as exc:
+        problem = getattr(exc, "problem", None) or str(exc)
+        raise ValueError(
+            f"Skill {name!r}: frontmatter is not valid: {problem}"
+        ) from exc
     if not isinstance(frontmatter, dict):
         raise ValueError(f"Skill {name!r}: frontmatter is not a mapping")
     for field in ("name", "description"):
         if not isinstance(frontmatter.get(field), str):
             raise ValueError(f"Skill {name!r}: frontmatter has no string {field!r}")
     try:
-        # YAML has values that JSON cannot carry, such as dates. Fail here
-        # rather than when a client asks for the entry.
-        json.dumps(frontmatter)
-    except TypeError as exc:
+        # Some YAML values have no JSON form: an infinite number, or a value
+        # with an explicit tag such as !!binary. Fail here rather than when a
+        # client asks for the entry.
+        json.dumps(frontmatter, allow_nan=False)
+    except (TypeError, ValueError) as exc:
         raise ValueError(f"Skill {name!r}: frontmatter is not JSON: {exc}") from exc
     return frontmatter
 
@@ -227,7 +331,8 @@ def attach(server: Server[Any], catalog: SkillCatalog) -> None:
     """Make ``server`` serve ``catalog`` over the Skills extension.
 
     Declares the extension, and registers ``skills/list``, ``skills/get``,
-    ``resources/list`` and ``resources/read``. Registering ``resources/list``
+    ``resources/list``, ``resources/templates/list`` and ``resources/read``.
+    Registering ``resources/list``
     is what makes the SDK declare the ``resources`` capability, which the
     extension requires. It also shows the skill files to clients that do not
     know the extension, as ordinary resources.
@@ -287,6 +392,16 @@ def attach(server: Server[Any], catalog: SkillCatalog) -> None:
             resources=listed, ttl_ms=CACHE_TTL_MS, cache_scope=CACHE_SCOPE
         )
 
+    async def list_resource_templates(
+        ctx: Any, params: types.PaginatedRequestParams
+    ) -> types.ListResourceTemplatesResult:
+        # There are none: every skill file is a fixed resource. A client that
+        # sees the resources capability may still ask.
+        reject_cursor(params)
+        return types.ListResourceTemplatesResult(
+            resource_templates=[], ttl_ms=CACHE_TTL_MS, cache_scope=CACHE_SCOPE
+        )
+
     async def read_resource(
         ctx: Any, params: types.ReadResourceRequestParams
     ) -> types.ReadResourceResult:
@@ -316,6 +431,11 @@ def attach(server: Server[Any], catalog: SkillCatalog) -> None:
     server.add_request_handler("skills/get", GetSkillRequestParams, get_skill)
     server.add_request_handler(
         "resources/list", types.PaginatedRequestParams, list_resources
+    )
+    server.add_request_handler(
+        "resources/templates/list",
+        types.PaginatedRequestParams,
+        list_resource_templates,
     )
     server.add_request_handler(
         "resources/read", types.ReadResourceRequestParams, read_resource
