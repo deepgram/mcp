@@ -1,0 +1,32 @@
+{
+  "repository": "https://github.com/deepgram/skills",
+  "revision": "02bc27cb88b97c36ad552ff0e98e7c522fd06f90",
+  "files": {
+    "api/SKILL.md": "sha256:1f6144b00b4677061ce1d2fd5d456dec6a32921059b3128afdb6bc6eb751aea5",
+    "api/references/agent.md": "sha256:2022737fe506821c553881d5c16ba888c848d70f719a3ef829c8a9f7f6e8c8c3",
+    "api/references/auth.md": "sha256:3207285f58f283b2179d3f34e402399decd48db1a3d6abfd18b6934228e8c69e",
+    "api/references/listen.md": "sha256:f8d5d1fe5fa408074c75d8ead2ca62f268ff37d67f426eca8bf6e1b40532e073",
+    "api/references/models.md": "sha256:13daff24e02b2cfe43bee706ec28da86e3d4e5877c95a1d8094b20c502cd82b4",
+    "api/references/projects.md": "sha256:a79d449c59105236466f6e9944ac39cb39d706854befcf3f04038df69fa61d59",
+    "api/references/read.md": "sha256:9f550638089b4c0f9e206080eb758d98bb4c4ddb00b9c8203d1a1d8b7780961e",
+    "api/references/self-hosted.md": "sha256:13a25c30e7112e588d83c1d64bfd4d16586d0b888e95afdab45752e3e2dd050e",
+    "api/references/speak.md": "sha256:44b27d2c7dad04616f96f260dcbba691fe4fd960143864e65d7cf9776423eb1f",
+    "audio-intelligence/SKILL.md": "sha256:0a1c218cd8b1caa6a17306e8b41549928e82447d2bf9c69c7231ed31f1052b6f",
+    "browser-agent/SKILL.md": "sha256:d6b126b06be82fdc97810b79b71d4bb5e55f7bbd76ab73b8a8f70e04184e398d",
+    "cli/SKILL.md": "sha256:92485007191eb04f7e48f1d373f466cd3b59921fb36072aab5e3a0c811b07cec",
+    "docs/SKILL.md": "sha256:7967a5d853622360b9dfe1a71545df2bf3b3339baa8294eb27ebe9cf2d9b1636",
+    "examples/SKILL.md": "sha256:bfb975805b3462e34551074c3f32a11c17741bce33ade34e5959aa7a9298816a",
+    "recipes/SKILL.md": "sha256:79705f8b19207d2816ff6fe4910b9c8863a4a92405dec3514cdeb2ddeb8ad3ea",
+    "self-hosted/SKILL.md": "sha256:baf3784d8a41d7e96d3582e601d8a69adfdb39f393799003ab29e29ee1342e46",
+    "self-hosted/references/docker-podman.md": "sha256:96a4185cb500d9bee0fab9d9b3a2b942312a734431288e1b69150ddb7858d598",
+    "self-hosted/references/hardware.md": "sha256:c9df7cdc64d642bf1a22340a27e408cfa82286b5b2441f3da1b0fc6b6afcf350",
+    "self-hosted/references/kubernetes.md": "sha256:79d32df3a96eb4865a579966da18f6a87d8537769a5f14a5efcf7296274ba6bd",
+    "self-hosted/references/sagemaker.md": "sha256:5358eb38df4e867df5a397c18d5b7191913ffb2c5f71ee155b2bf2f14d044861",
+    "setup-mcp/SKILL.md": "sha256:5e0be215b72e01088131ec82c0b58ead08d8f5c69d7b741b49f8a184dffbf088",
+    "speech-to-text/SKILL.md": "sha256:77344471dd432a3e81b552ffc20ac2c22d84dfc7e5ef427bc46bcdf890ad5090",
+    "starters/SKILL.md": "sha256:90e4fb3330d6a9051f880d1e97b28055560d791cf702a0666c92e38508749832",
+    "text-intelligence/SKILL.md": "sha256:defe700597b803b4bc12c7831eed563f4cfcb845ebc79583b3e7d1c2158ba6d6",
+    "text-to-speech/SKILL.md": "sha256:83ef6d60c85a54bba15f5f363e6409e09eb339874bac45c54e4507ef10208ec2",
+    "voice-agent/SKILL.md": "sha256:c5ffc3171d8b5a8a94633af061c97d8007206b8e99289b01c669aedcabd73464"
+  }
+}

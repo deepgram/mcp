@@ -1,0 +1,4 @@
+# The commit of https://github.com/deepgram/skills whose skills ship inside
+# this package. To bump it, change the commit below and run
+# `uv run python scripts/sync_skills.py`. See the README.
+02bc27cb88b97c36ad552ff0e98e7c522fd06f90
