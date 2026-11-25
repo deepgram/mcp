@@ -21,6 +21,7 @@ dependencies = [
     "mcp>=2.3.0,<3",
     "httpx2>=2.10.0",
     "pydantic>=2.10.1",
+    "pyyaml>=6.0",
     "uvicorn>=0.30.0",
     "starlette>=0.37.0",
 ]
@@ -36,6 +37,8 @@ dev = [
     "pytest-mock>=3.14.0",
     "mypy>=1.13.0",
     "ruff>=0.8.1",
+    "types-pyyaml>=6.0",
+    "jsonschema>=4.20.0",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,6 +1,6 @@
 # deepgram-mcp
 
-Deepgram's [Model Context Protocol](https://modelcontextprotocol.io) server — gives AI editors (Claude Code, Cursor, Windsurf, and others) direct access to Deepgram's speech, transcription, and audio intelligence tools.
+Deepgram's [Model Context Protocol](https://modelcontextprotocol.io) server — gives AI editors (Claude Code, Cursor, Windsurf, and others) direct access to Deepgram's speech, transcription, and audio intelligence tools. It also serves Deepgram's [agent skills](#skills) to clients that support skills over MCP.
 
 **Standalone package.** Install `deepgram-mcp` directly if you want just the MCP server without the full CLI suite. If you already use the [Deepgram CLI](https://github.com/deepgram/cli) (`pip install deepctl`), `deepgram-mcp` is included as a dependency and the `dg mcp` command wraps it — no separate install needed.
 
@@ -9,6 +9,35 @@ Deepgram's [Model Context Protocol](https://modelcontextprotocol.io) server — 
 Most MCP servers ship tools as hardcoded Python. When the provider adds a new tool, you must upgrade the package to get it.
 
 `deepgram-mcp` fetches its tool list from Deepgram's API at runtime. New tools appear in your editor the next time you connect — no package upgrade required.
+
+## Skills
+
+`deepgram-mcp` also serves Deepgram's [agent skills](https://github.com/deepgram/skills): instructions that teach an AI coding tool how to use Deepgram's speech-to-text, text-to-speech, voice agent and audio intelligence APIs. An agent that runs `deepgram-mcp` gets the skills with no separate install.
+
+The skills are served with the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) (`io.modelcontextprotocol/skills`), which is in beta. A client that supports the extension discovers them with `skills/list` and `skills/get`, and reads each file with `resources/read` under a `skill://` URI, for example `skill://speech-to-text/SKILL.md`. Each skill's entry lists all of its files with a SHA-256 digest and a size, so the client can verify what it reads. A client that does not support the extension sees the same files as ordinary MCP resources.
+
+Unlike the tools, the skills are not fetched at runtime. A copy ships inside the package and is served from disk, so the skills work offline and change only when you upgrade `deepgram-mcp`. The server still needs a Deepgram API key to start.
+
+The extension is specified for MCP protocol revision 2026-07-28, and the server declares it to clients that connect with that revision. Both transports answer the skills methods. Use `stdio` for skills: the `sse` transport predates that revision, so a client that supports skills may not look for them there.
+
+### Updating the bundled skills
+
+The skills are a copy of [deepgram/skills](https://github.com/deepgram/skills) at one commit. They live in `src/deepgram_mcp/bundled_skills/` and are generated: do not edit them here. Change a skill in deepgram/skills, then bump the copy.
+
+1. Put the new commit SHA in [`SKILLS_REVISION`](./SKILLS_REVISION). Use the full 40-character SHA of a commit on deepgram/skills, usually the one a release tag points to.
+2. Regenerate the copy:
+
+   ```bash
+   uv run python scripts/sync_skills.py
+   ```
+
+3. Run the tests and commit `SKILLS_REVISION` together with the regenerated files:
+
+   ```bash
+   uv run pytest
+   ```
+
+`uv run python scripts/sync_skills.py --check` reports whether the copy matches the pinned commit without changing anything. Both commands download from GitHub. The tests do not: they compare the bundled files with the digests the script recorded, so a hand edit, or a bumped pin without a regenerated copy, fails the test suite.
 
 ## Requirements
 

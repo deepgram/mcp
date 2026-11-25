@@ -43,6 +43,8 @@ async def run_proxy(
     from mcp.client.streamable_http import streamable_http_client
     from mcp.server.lowlevel import Server
 
+    from . import skills
+
     mcp_url = f"{base_url.rstrip('/')}/kapa/mcp"
     headers = {"Authorization": f"Token {api_key}"}
 
@@ -99,6 +101,20 @@ async def run_proxy(
             on_list_tools=handle_list_tools,
             on_call_tool=handle_call_tool,
         )
+
+        # Serve the skills bundled with this package next to the proxied tools.
+        # They are an addition: if they cannot be loaded, say so and carry on,
+        # so that a packaging fault never takes the tools down with it.
+        try:
+            catalog = skills.SkillCatalog.bundled()
+            skills.attach(local, catalog)
+        except Exception as exc:
+            print(f"Warning: not serving skills: {exc}", file=sys.stderr)
+        else:
+            if debug:
+                names = [skill.frontmatter["name"] for skill in catalog.skills]
+                print(f"[DEBUG] Skills: {names}", file=sys.stderr)
+
         init_options = local.create_initialization_options()
 
         if transport == "stdio":

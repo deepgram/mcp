@@ -23,6 +23,7 @@ from mcp.client.sse import sse_client
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
+from pydantic import ConfigDict, TypeAdapter
 
 from deepgram_mcp.proxy import run_proxy
 
@@ -219,3 +220,22 @@ async def proxy_over_sse(
                     yield session
             finally:
                 servers[0].should_exit = True
+
+
+class _AnyParams(types.RequestParams):
+    model_config = ConfigDict(extra="allow")
+
+
+_RAW_RESULT: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
+
+
+async def request(session: ClientSession, method: str, **params: Any) -> dict[str, Any]:
+    """Send any request and return its result as the JSON object on the wire.
+
+    The typed client methods parse results into models, which hides whether a
+    field was really sent. This is also the only way to call a method the SDK
+    has no client support for, such as ``skills/list``.
+    """
+    return await session.send_request(
+        types.Request(method=method, params=_AnyParams(**params)), _RAW_RESULT
+    )
