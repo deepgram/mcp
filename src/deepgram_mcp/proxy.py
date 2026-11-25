@@ -3,9 +3,24 @@
 from __future__ import annotations
 
 import sys
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 DEFAULT_BASE_URL = "https://api.dx.deepgram.com"
+
+# Timeouts for the connection to the remote server, in seconds. These are the
+# MCP SDK's own defaults; httpx2's 5 second default is too short for a response
+# stream the remote holds open while a tool runs.
+REMOTE_TIMEOUT = 30.0
+REMOTE_READ_TIMEOUT = 300.0
+
+
+def package_version() -> str:
+    """The installed deepgram-mcp version, reported to clients as serverInfo.version."""
+    try:
+        return version("deepgram-mcp")
+    except PackageNotFoundError:  # running from a source tree that was never installed
+        return "0.0.0"
 
 
 async def run_proxy(
@@ -18,12 +33,12 @@ async def run_proxy(
     debug: bool,
 ) -> None:
     """Connect to remote Deepgram MCP server and expose tools locally."""
+    import httpx2
     import mcp.server.stdio
     import mcp.types as types
     from mcp.client.session import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
-    from mcp.server.lowlevel import NotificationOptions, Server
-    from mcp.server.models import InitializationOptions
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.server.lowlevel import Server
 
     mcp_url = f"{base_url.rstrip('/')}/kapa/mcp"
     headers = {"Authorization": f"Token {api_key}"}
@@ -31,50 +46,62 @@ async def run_proxy(
     if debug:
         print(f"[DEBUG] Connecting to {mcp_url}", file=sys.stderr)
 
-    async with streamablehttp_client(url=mcp_url, headers=headers) as (
-        read_stream,
-        write_stream,
-        _get_session_id,
+    async with (
+        httpx2.AsyncClient(
+            headers=headers,
+            timeout=httpx2.Timeout(REMOTE_TIMEOUT, read=REMOTE_READ_TIMEOUT),
+        ) as http_client,
+        streamable_http_client(url=mcp_url, http_client=http_client) as (
+            read_stream,
+            write_stream,
+        ),
+        ClientSession(read_stream, write_stream) as remote,
     ):
-        async with ClientSession(read_stream, write_stream) as remote:
-            await remote.initialize()
+        await remote.initialize()
 
-            # Discover remote tools
-            tools_result = await remote.list_tools()
-            remote_tools: list[types.Tool] = tools_result.tools
+        # Discover remote tools
+        tools_result = await remote.list_tools()
+        remote_tools: list[types.Tool] = tools_result.tools
 
-            if debug:
-                names = [t.name for t in remote_tools]
-                print(f"[DEBUG] Remote tools: {names}", file=sys.stderr)
+        if debug:
+            names = [t.name for t in remote_tools]
+            print(f"[DEBUG] Remote tools: {names}", file=sys.stderr)
 
-            # Create local server that proxies everything to the remote
-            local = Server("Deepgram MCP")
+        async def handle_list_tools(
+            ctx: Any, params: types.PaginatedRequestParams | None
+        ) -> types.ListToolsResult:
+            return types.ListToolsResult(tools=remote_tools)
 
-            @local.list_tools()
-            async def handle_list_tools() -> list[types.Tool]:
-                return remote_tools
+        async def handle_call_tool(
+            ctx: Any, params: types.CallToolRequestParams
+        ) -> types.CallToolResult:
+            # Only the content blocks are forwarded, and a failed call is
+            # reported as a tool error rather than a protocol error. Both match
+            # what this proxy did on MCP SDK 1.x.
+            try:
+                result = await remote.call_tool(params.name, params.arguments or {})
+            except Exception as exc:
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=str(exc))],
+                    is_error=True,
+                )
+            return types.CallToolResult(content=result.content)
 
-            @local.call_tool()
-            async def handle_call_tool(
-                name: str, arguments: dict[str, Any] | None
-            ) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
-                result = await remote.call_tool(name, arguments or {})
-                return result.content  # type: ignore[return-value]
+        # Create local server that proxies everything to the remote
+        local: Server[Any] = Server(
+            "deepgram-mcp",
+            version=package_version(),
+            title="Deepgram MCP",
+            on_list_tools=handle_list_tools,
+            on_call_tool=handle_call_tool,
+        )
+        init_options = local.create_initialization_options()
 
-            init_options = InitializationOptions(
-                server_name="deepgram-mcp",
-                server_version="0.1.10",
-                capabilities=local.get_capabilities(
-                    notification_options=NotificationOptions(),
-                    experimental_capabilities={},
-                ),
-            )
-
-            if transport == "stdio":
-                async with mcp.server.stdio.stdio_server() as (srv_r, srv_w):
-                    await local.run(srv_r, srv_w, init_options)
-            elif transport == "sse":
-                await _run_sse_server(local, init_options, host, port)
+        if transport == "stdio":
+            async with mcp.server.stdio.stdio_server() as (srv_r, srv_w):
+                await local.run(srv_r, srv_w, init_options)
+        elif transport == "sse":
+            await _run_sse_server(local, init_options, host, port)
 
 
 async def _run_sse_server(

@@ -18,7 +18,8 @@ classifiers = [
 ]
 keywords = ["deepgram", "mcp", "model-context-protocol", "ai", "speech", "transcription"]
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=2.3.0,<3",
+    "httpx2>=2.10.0",
     "pydantic>=2.10.1",
     "uvicorn>=0.30.0",
     "starlette>=0.37.0",

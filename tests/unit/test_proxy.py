@@ -28,10 +28,10 @@ class TestRunProxy:
             base_url="https://api.dx.deepgram.com",
             debug=False,
         )
-        mcp_stack["streamablehttp_client"].assert_called_once_with(
-            url="https://api.dx.deepgram.com/kapa/mcp",
-            headers={"Authorization": "Token test-key"},
-        )
+        mcp_stack["streamable_http_client"].assert_called_once()
+        _, call_kwargs = mcp_stack["streamable_http_client"].call_args
+        assert call_kwargs["url"] == "https://api.dx.deepgram.com/kapa/mcp"
+        assert call_kwargs["http_client"].headers["Authorization"] == "Token test-key"
 
     async def test_strips_trailing_slash_from_base_url(
         self, mcp_stack: dict[str, Any]
@@ -44,10 +44,10 @@ class TestRunProxy:
             base_url="https://api.dx.deepgram.com/",
             debug=False,
         )
-        mcp_stack["streamablehttp_client"].assert_called_once_with(
-            url="https://api.dx.deepgram.com/kapa/mcp",
-            headers={"Authorization": "Token test-key"},
-        )
+        mcp_stack["streamable_http_client"].assert_called_once()
+        _, call_kwargs = mcp_stack["streamable_http_client"].call_args
+        assert call_kwargs["url"] == "https://api.dx.deepgram.com/kapa/mcp"
+        assert call_kwargs["http_client"].headers["Authorization"] == "Token test-key"
 
     async def test_authorization_header_uses_token_scheme(
         self, mcp_stack: dict[str, Any]
@@ -60,8 +60,9 @@ class TestRunProxy:
             base_url=DEFAULT_BASE_URL,
             debug=False,
         )
-        _, call_kwargs = mcp_stack["streamablehttp_client"].call_args
-        assert call_kwargs["headers"] == {"Authorization": "Token my-secret-key"}
+        _, call_kwargs = mcp_stack["streamable_http_client"].call_args
+        http_client = call_kwargs["http_client"]
+        assert http_client.headers["Authorization"] == "Token my-secret-key"
 
     async def test_initializes_remote_session(self, mcp_stack: dict[str, Any]) -> None:
         await run_proxy(
@@ -211,10 +212,10 @@ class TestRunProxy:
             base_url="https://staging.api.deepgram.com",
             debug=False,
         )
-        mcp_stack["streamablehttp_client"].assert_called_once_with(
-            url="https://staging.api.deepgram.com/kapa/mcp",
-            headers={"Authorization": "Token test-key"},
-        )
+        mcp_stack["streamable_http_client"].assert_called_once()
+        _, call_kwargs = mcp_stack["streamable_http_client"].call_args
+        assert call_kwargs["url"] == "https://staging.api.deepgram.com/kapa/mcp"
+        assert call_kwargs["http_client"].headers["Authorization"] == "Token test-key"
 
 
 class TestRunSseServer:

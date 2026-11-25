@@ -32,12 +32,8 @@ def mock_remote(mock_tool: MagicMock) -> AsyncMock:
 def mock_local_server() -> MagicMock:
     """Mock local MCP Server that acts as a passthrough proxy."""
     server = MagicMock()
-    server.get_capabilities.return_value = MagicMock()
+    server.create_initialization_options.return_value = MagicMock()
     server.run = AsyncMock()
-    # Decorators: @server.list_tools() and @server.call_tool() each return a
-    # callable that accepts the handler function and returns it unchanged.
-    server.list_tools.return_value = lambda f: f
-    server.call_tool.return_value = lambda f: f
     return server
 
 
@@ -51,9 +47,9 @@ def mcp_stack(mock_remote: AsyncMock, mock_local_server: MagicMock) -> dict[str,
     """
     from unittest.mock import patch
 
-    # streamablehttp_client async context manager → (read, write, get_id)
+    # streamable_http_client async context manager → (read, write)
     streams_cm = AsyncMock()
-    streams_cm.__aenter__.return_value = (AsyncMock(), AsyncMock(), MagicMock())
+    streams_cm.__aenter__.return_value = (AsyncMock(), AsyncMock())
     streams_cm.__aexit__.return_value = None
 
     # ClientSession async context manager → remote
@@ -68,7 +64,7 @@ def mcp_stack(mock_remote: AsyncMock, mock_local_server: MagicMock) -> dict[str,
 
     with (
         patch(
-            "mcp.client.streamable_http.streamablehttp_client",
+            "mcp.client.streamable_http.streamable_http_client",
             return_value=streams_cm,
         ) as p_http,
         patch(
@@ -80,16 +76,12 @@ def mcp_stack(mock_remote: AsyncMock, mock_local_server: MagicMock) -> dict[str,
             return_value=mock_local_server,
         ) as p_server,
         patch("mcp.server.stdio.stdio_server", return_value=stdio_cm) as p_stdio,
-        patch("mcp.server.models.InitializationOptions") as p_init_opts,
-        patch("mcp.server.lowlevel.NotificationOptions") as p_notif_opts,
     ):
         yield {
-            "streamablehttp_client": p_http,
+            "streamable_http_client": p_http,
             "ClientSession": p_session,
             "Server": p_server,
             "stdio_server": p_stdio,
-            "InitializationOptions": p_init_opts,
-            "NotificationOptions": p_notif_opts,
             "remote": mock_remote,
             "local": mock_local_server,
             "streams_cm": streams_cm,
