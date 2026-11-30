@@ -34,6 +34,7 @@ from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 from pydantic import ConfigDict, TypeAdapter
+from sse_starlette.sse import AppStatus
 
 from deepgram_mcp.proxy import build_server, sse_app
 
@@ -184,6 +185,15 @@ async def _client_of(server: Server[Any]) -> AsyncIterator[ClientSession]:
 @asynccontextmanager
 async def _listening(app: Any) -> AsyncIterator[int]:
     """Serve an ASGI app on a loopback port the OS picks, and yield the port."""
+    # sse-starlette, which the MCP SDK streams its responses with, keeps one
+    # flag for the whole process that says a server is shutting down. It sets
+    # the flag when it sees a uvicorn server stop and never clears it, and from
+    # then on every streamed response in the process ends at once. A program
+    # runs one server and then exits, so that is fine there. These tests run
+    # many servers in one process: clear the flag, or a server stopped by an
+    # earlier test breaks this one. Whether an earlier test sets it depends on
+    # timing, so without this line the failures come and go.
+    AppStatus.should_exit = False
     config = uvicorn.Config(
         app,
         host="127.0.0.1",
