@@ -1,13 +1,32 @@
-"""Core MCP proxy logic — connects to Deepgram's remote MCP server and exposes tools locally."""
+"""Core MCP proxy logic — connects to Deepgram's remote MCP server and exposes tools locally.
+
+Three parts, composed by ``run_proxy``:
+
+- the remote: a session with Deepgram's remote MCP server, opened by
+  ``_connect_remote``;
+- the local server: ``build_server`` turns a remote session into a server that
+  proxies the remote's tools and serves the bundled skills;
+- a transport: stdio or SSE, each a function that runs a given server.
+"""
 
 from __future__ import annotations
 
 import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 
+from .models import TransportType
+
 if TYPE_CHECKING:
+    from mcp.client.session import ClientSession
+    from mcp.server.lowlevel import Server
+    from starlette.applications import Starlette
     from starlette.types import ASGIApp, Receive, Scope, Send
+
+    from .skills import SkillCatalog
 
 DEFAULT_BASE_URL = "https://api.dx.deepgram.com"
 
@@ -35,15 +54,27 @@ async def run_proxy(
     base_url: str,
     debug: bool,
 ) -> None:
-    """Connect to remote Deepgram MCP server and expose tools locally."""
+    """Connect to remote Deepgram MCP server and expose tools locally.
+
+    Raises:
+        ValueError: ``transport`` is not a ``TransportType``. Raised before
+            anything is connected.
+    """
+    serve = _runner_for(transport, host=host, port=port)
+    async with _connect_remote(
+        base_url=base_url, api_key=api_key, debug=debug
+    ) as remote:
+        await serve(await build_server(remote, debug=debug))
+
+
+@asynccontextmanager
+async def _connect_remote(
+    *, base_url: str, api_key: str, debug: bool = False
+) -> AsyncIterator[ClientSession]:
+    """Open a session with Deepgram's remote MCP server, ready for requests."""
     import httpx2
-    import mcp.server.stdio
-    import mcp.types as types
     from mcp.client.session import ClientSession
     from mcp.client.streamable_http import streamable_http_client
-    from mcp.server.lowlevel import Server
-
-    from . import skills
 
     mcp_url = f"{base_url.rstrip('/')}/kapa/mcp"
     headers = {"Authorization": f"Token {api_key}"}
@@ -63,65 +94,110 @@ async def run_proxy(
         ClientSession(read_stream, write_stream) as remote,
     ):
         await remote.initialize()
+        yield remote
 
-        # Discover remote tools
-        tools_result = await remote.list_tools()
-        remote_tools: list[types.Tool] = tools_result.tools
 
-        if debug:
-            names = [t.name for t in remote_tools]
-            print(f"[DEBUG] Remote tools: {names}", file=sys.stderr)
+async def build_server(
+    remote: ClientSession,
+    *,
+    load_skills: Callable[[], SkillCatalog] | None = None,
+    debug: bool = False,
+) -> Server[Any]:
+    """Build the local server: the remote's tools, plus the skills.
 
-        async def handle_list_tools(
-            ctx: Any, params: types.PaginatedRequestParams | None
-        ) -> types.ListToolsResult:
-            return types.ListToolsResult(tools=remote_tools)
+    Args:
+        remote: A session with the remote server that has completed its
+            handshake. Its tool list is fetched once, here; tool calls are
+            forwarded to it for as long as the returned server runs, so it
+            must stay open that long.
+        load_skills: Returns the skills to serve. Defaults to the skills
+            bundled with this package. The skills are an addition: if this
+            raises, a warning is printed and the server serves the tools
+            alone, so that a packaging fault never takes the tools down.
+        debug: Print the tool and skill names to stderr.
+    """
+    import mcp.types as types
+    from mcp.server.lowlevel import Server
 
-        async def handle_call_tool(
-            ctx: Any, params: types.CallToolRequestParams
-        ) -> types.CallToolResult:
-            # The remote's result is returned unchanged. Dropping its
-            # structuredContent breaks every tool that declares an outputSchema,
-            # and dropping isError turns the remote's tool errors into successes.
-            # A call the remote rejects outright is reported as a tool error
-            # rather than a protocol error, as it was on MCP SDK 1.x.
-            try:
-                return await remote.call_tool(params.name, params.arguments or {})
-            except Exception as exc:
-                return types.CallToolResult(
-                    content=[types.TextContent(type="text", text=str(exc))],
-                    is_error=True,
-                )
+    from . import skills
 
-        # Create local server that proxies everything to the remote
-        local: Server[Any] = Server(
-            "deepgram-mcp",
-            version=package_version(),
-            title="Deepgram MCP",
-            on_list_tools=handle_list_tools,
-            on_call_tool=handle_call_tool,
-        )
+    # Discover remote tools
+    tools_result = await remote.list_tools()
+    remote_tools: list[types.Tool] = tools_result.tools
 
-        # Serve the skills bundled with this package next to the proxied tools.
-        # They are an addition: if they cannot be loaded, say so and carry on,
-        # so that a packaging fault never takes the tools down with it.
+    if debug:
+        names = [t.name for t in remote_tools]
+        print(f"[DEBUG] Remote tools: {names}", file=sys.stderr)
+
+    async def handle_list_tools(
+        ctx: Any, params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=remote_tools)
+
+    async def handle_call_tool(
+        ctx: Any, params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
+        # The remote's result is returned unchanged. Dropping its
+        # structuredContent breaks every tool that declares an outputSchema,
+        # and dropping isError turns the remote's tool errors into successes.
+        # A call the remote rejects outright is reported as a tool error
+        # rather than a protocol error, as it was on MCP SDK 1.x.
         try:
-            catalog = skills.SkillCatalog.bundled()
-            skills.attach(local, catalog)
+            return await remote.call_tool(params.name, params.arguments or {})
         except Exception as exc:
-            print(f"Warning: not serving skills: {exc}", file=sys.stderr)
-        else:
-            if debug:
-                names = [skill.frontmatter["name"] for skill in catalog.skills]
-                print(f"[DEBUG] Skills: {names}", file=sys.stderr)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=str(exc))],
+                is_error=True,
+            )
 
-        init_options = local.create_initialization_options()
+    # Create local server that proxies everything to the remote
+    local: Server[Any] = Server(
+        "deepgram-mcp",
+        version=package_version(),
+        title="Deepgram MCP",
+        on_list_tools=handle_list_tools,
+        on_call_tool=handle_call_tool,
+    )
 
-        if transport == "stdio":
-            async with mcp.server.stdio.stdio_server() as (srv_r, srv_w):
-                await local.run(srv_r, srv_w, init_options)
-        elif transport == "sse":
-            await _run_sse_server(local, init_options, host, port)
+    try:
+        catalog = (load_skills or skills.SkillCatalog.bundled)()
+        skills.attach(local, catalog)
+    except Exception as exc:
+        print(f"Warning: not serving skills: {exc}", file=sys.stderr)
+    else:
+        if debug:
+            names = [skill.frontmatter["name"] for skill in catalog.skills]
+            print(f"[DEBUG] Skills: {names}", file=sys.stderr)
+
+    return local
+
+
+def _runner_for(
+    transport: str, *, host: str, port: int
+) -> Callable[[Server[Any]], Awaitable[None]]:
+    """Return the function that runs a server on the named transport."""
+    runners: dict[TransportType, Callable[[Server[Any]], Awaitable[None]]] = {
+        TransportType.STDIO: _serve_stdio,
+        TransportType.SSE: partial(_serve_sse, host=host, port=port),
+    }
+    # ValueError for a name that is not a transport.
+    return runners[TransportType(transport)]
+
+
+async def _serve_stdio(server: Server[Any]) -> None:
+    """Run ``server`` on this process's stdin and stdout."""
+    import mcp.server.stdio
+
+    async with mcp.server.stdio.stdio_server() as (read, write):
+        await server.run(read, write, server.create_initialization_options())
+
+
+async def _serve_sse(server: Server[Any], *, host: str, port: int) -> None:
+    """Run ``server`` over SSE on ``host`` and ``port``."""
+    import uvicorn
+
+    config = uvicorn.Config(sse_app(server), host=host, port=port, log_level="warning")
+    await uvicorn.Server(config).serve()
 
 
 class _RawAsgiEndpoint:
@@ -139,25 +215,24 @@ class _RawAsgiEndpoint:
         await self._app(scope, receive, send)
 
 
-async def _run_sse_server(
-    server: Any,
-    init_options: Any,
-    host: str,
-    port: int,
-) -> None:
-    """Run local MCP server with SSE transport."""
-    import uvicorn
+def sse_app(server: Server[Any]) -> Starlette:
+    """Return the ASGI app that serves ``server`` over SSE.
+
+    ``GET /sse`` opens a connection and ``POST /messages`` carries the client's
+    messages. Each connection runs the server on its own pair of streams.
+    """
     from mcp.server.sse import SseServerTransport
     from starlette.applications import Starlette
     from starlette.routing import Route
 
     sse = SseServerTransport("/messages")
+    init_options = server.create_initialization_options()
 
     async def handle_sse(scope: Scope, receive: Receive, send: Send) -> None:
         async with sse.connect_sse(scope, receive, send) as (read, write):
             await server.run(read, write, init_options)
 
-    app = Starlette(
+    return Starlette(
         routes=[
             Route("/sse", endpoint=_RawAsgiEndpoint(handle_sse), methods=["GET"]),
             Route(
@@ -167,7 +242,3 @@ async def _run_sse_server(
             ),
         ]
     )
-
-    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
-    srv = uvicorn.Server(config)
-    await srv.serve()

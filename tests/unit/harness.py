@@ -1,34 +1,46 @@
 """Run the real proxy against a stand-in for Deepgram's remote server.
 
-Nothing from the MCP SDK is mocked here. The only things replaced are the HTTP
-connection to the remote server (served in memory by ``FakeRemote``) and, for
-stdio, the process's own stdin and stdout. Everything between them is the code
-that runs in production, so a change in the SDK that breaks the proxy breaks
-these tests too.
+Nothing is mocked or patched here. ``FakeRemote`` is a real MCP server that
+stands where Deepgram's remote server would be, and the proxy is reached the
+way a client reaches it:
+
+- ``proxy_in_memory`` hands the proxy a session with the fake remote and runs
+  the server it builds on in-memory streams. Most tests use it: it is fast and
+  runs everything except the wire formats.
+- ``proxy_over_sse`` serves the same server over SSE on a loopback port.
+- ``proxy_process_over_stdio`` and ``proxy_process_over_sse`` start the
+  installed program as a real process, which connects to the fake remote over
+  real HTTP. A few tests use them to cover what the others skip: the command
+  line, the connection to the remote, and each transport end to end.
 """
 
 from __future__ import annotations
 
+import socket
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from functools import partial
+from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import anyio
 import mcp.types as types
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 from pydantic import ConfigDict, TypeAdapter
 
-from deepgram_mcp.proxy import run_proxy
+from deepgram_mcp.proxy import build_server, sse_app
 
 # Fail instead of hanging the test run if a server never answers.
 TIMEOUT = 20.0
+# Starting a Python process and importing the MCP SDK can take seconds on CI.
+PROCESS_TIMEOUT = 60.0
 
 # Shaped like the real remote's only tool, search_deepgram_knowledge_sources,
 # which declares an output schema. A client rejects the result of such a tool
@@ -70,13 +82,18 @@ REJECTED_TOOL = types.Tool(
 
 
 class FakeRemote:
-    """An in-memory MCP server standing in for api.dx.deepgram.com/kapa/mcp."""
+    """An MCP server standing in for api.dx.deepgram.com/kapa/mcp.
+
+    ``session`` reaches it in memory and ``serve_http`` over real HTTP. Either
+    way it records what it was asked.
+    """
 
     def __init__(self) -> None:
         self.tools = [SEARCH_TOOL, FAILING_TOOL, REJECTED_TOOL]
-        self.connections: list[dict[str, Any]] = []
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.list_tools_requests = 0
+        # One entry per HTTP request received through ``serve_http``.
+        self.http_requests: list[dict[str, str | None]] = []
 
     async def _list_tools(self, ctx: Any, params: Any) -> types.ListToolsResult:
         self.list_tools_requests += 1
@@ -102,29 +119,87 @@ class FakeRemote:
             },
         )
 
-    @asynccontextmanager
-    async def connect(
-        self, url: str, *, http_client: Any = None, **_: Any
-    ) -> AsyncIterator[tuple[Any, Any]]:
-        """Replacement for ``mcp.client.streamable_http.streamable_http_client``."""
-        self.connections.append({"url": url, "headers": dict(http_client.headers)})
-        server: Server[Any] = Server(
+    def _server(self) -> Server[Any]:
+        return Server(
             "fake-remote",
             version="1.0.0",
             on_list_tools=self._list_tools,
             on_call_tool=self._call_tool,
         )
-        async with (
-            create_client_server_memory_streams() as (client, (srv_read, srv_write)),
-            anyio.create_task_group() as tg,
-        ):
-            tg.start_soon(
-                server.run, srv_read, srv_write, server.create_initialization_options()
-            )
-            try:
-                yield client
-            finally:
-                tg.cancel_scope.cancel()
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[ClientSession]:
+        """Yield a session with this remote, as the proxy holds one in production."""
+        async with _client_of(self._server()) as session:
+            await session.initialize()
+            yield session
+
+    @asynccontextmanager
+    async def serve_http(self) -> AsyncIterator[str]:
+        """Serve this remote over HTTP on a loopback port and yield its base URL.
+
+        The MCP endpoint is at ``/kapa/mcp`` under that URL, where the real
+        remote has it.
+        """
+        app = self._server().streamable_http_app(streamable_http_path="/kapa/mcp")
+
+        async def recording(scope: Any, receive: Any, send: Any) -> None:
+            if scope["type"] == "http":
+                headers = {
+                    name.decode("latin-1"): value.decode("latin-1")
+                    for name, value in scope["headers"]
+                }
+                self.http_requests.append(
+                    {
+                        "path": scope["path"],
+                        "authorization": headers.get("authorization"),
+                    }
+                )
+            await app(scope, receive, send)
+
+        async with _listening(recording) as port:
+            yield f"http://127.0.0.1:{port}"
+
+
+@asynccontextmanager
+async def _client_of(server: Server[Any]) -> AsyncIterator[ClientSession]:
+    """Run ``server`` on in-memory streams and yield a client session for it.
+
+    The session has not opened the connection yet: the caller chooses how.
+    """
+    async with (
+        create_client_server_memory_streams() as (client, (srv_read, srv_write)),
+        anyio.create_task_group() as tg,
+    ):
+        tg.start_soon(
+            server.run, srv_read, srv_write, server.create_initialization_options()
+        )
+        try:
+            async with ClientSession(*client) as session:
+                yield session
+        finally:
+            tg.cancel_scope.cancel()
+
+
+@asynccontextmanager
+async def _listening(app: Any) -> AsyncIterator[int]:
+    """Serve an ASGI app on a loopback port the OS picks, and yield the port."""
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=0,
+        log_level="warning",
+        timeout_graceful_shutdown=1,
+    )
+    server = uvicorn.Server(config)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(server.serve)
+        try:
+            while not server.started:
+                await anyio.sleep(0.01)
+            yield server.servers[0].sockets[0].getsockname()[1]
+        finally:
+            server.should_exit = True
 
 
 async def handshake(session: ClientSession, era: str) -> None:
@@ -141,85 +216,127 @@ async def handshake(session: ClientSession, era: str) -> None:
 
 
 @asynccontextmanager
-async def proxy_over_stdio(
-    remote: FakeRemote, *, era: str = "legacy", api_key: str = "test-key"
+async def proxy_in_memory(
+    remote: FakeRemote, *, era: str = "legacy", **options: Any
 ) -> AsyncIterator[ClientSession]:
-    """Run the proxy on stdio and yield a client session connected to it."""
-    async with create_client_server_memory_streams() as (client, server_streams):
+    """Yield a client session connected to the proxy's server, all in memory.
 
-        @asynccontextmanager
-        async def stdio_server() -> AsyncIterator[tuple[Any, Any]]:
-            yield server_streams
-
-        with (
-            patch("mcp.client.streamable_http.streamable_http_client", remote.connect),
-            patch("mcp.server.stdio.stdio_server", stdio_server),
-            anyio.fail_after(TIMEOUT),
-        ):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(
-                    partial(
-                        run_proxy,
-                        transport="stdio",
-                        host="127.0.0.1",
-                        port=0,
-                        api_key=api_key,
-                        base_url="https://remote.invalid",
-                        debug=False,
-                    )
-                )
-                async with ClientSession(*client) as session:
-                    await handshake(session, era)
-                    yield session
-                tg.cancel_scope.cancel()
+    ``options`` are passed to ``build_server``.
+    """
+    with anyio.fail_after(TIMEOUT):
+        async with remote.session() as remote_session:
+            server = await build_server(remote_session, **options)
+            async with _client_of(server) as session:
+                await handshake(session, era)
+                yield session
 
 
 @asynccontextmanager
 async def proxy_over_sse(
-    remote: FakeRemote, *, era: str = "legacy", api_key: str = "test-key"
+    remote: FakeRemote, *, era: str = "legacy"
 ) -> AsyncIterator[ClientSession]:
-    """Run the proxy's SSE server on a loopback port and yield a client session.
+    """Yield a client session connected to the proxy's server over SSE.
 
-    This starts the real uvicorn server, because an SSE response cannot be
-    streamed through an in-process ASGI transport. It binds port 0 on
-    127.0.0.1 and reads back the port the OS assigned.
+    This runs a real HTTP server, because an SSE response cannot be streamed
+    through an in-process ASGI transport.
     """
-    servers: list[uvicorn.Server] = []
+    with anyio.fail_after(TIMEOUT):
+        async with remote.session() as remote_session:
+            server = await build_server(remote_session)
+            async with (
+                _listening(sse_app(server)) as port,
+                sse_client(f"http://127.0.0.1:{port}/sse") as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await handshake(session, era)
+                yield session
 
-    class RecordingServer(uvicorn.Server):
-        def __init__(self, config: uvicorn.Config) -> None:
-            super().__init__(config)
-            servers.append(self)
 
-    with (
-        patch("mcp.client.streamable_http.streamable_http_client", remote.connect),
-        patch("uvicorn.Server", RecordingServer),
-        anyio.fail_after(TIMEOUT),
-    ):
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(
-                partial(
-                    run_proxy,
-                    transport="sse",
-                    host="127.0.0.1",
-                    port=0,
-                    api_key=api_key,
-                    base_url="https://remote.invalid",
-                    debug=False,
-                )
-            )
-            while not (servers and servers[0].started):
-                await anyio.sleep(0.01)
-            port = servers[0].servers[0].sockets[0].getsockname()[1]
+def _program(base_url: str, api_key: str, *arguments: str) -> list[str]:
+    """The command line that starts the installed program."""
+    return [
+        sys.executable,
+        "-m",
+        "deepgram_mcp",
+        "--base-url",
+        base_url,
+        "--api-key",
+        api_key,
+        *arguments,
+    ]
+
+
+@asynccontextmanager
+async def proxy_process_over_stdio(
+    base_url: str, *arguments: str, api_key: str = "test-key", stderr: Path
+) -> AsyncIterator[ClientSession]:
+    """Start the program on stdio and yield a client session on its pipes.
+
+    What the process prints to stderr is written to the file ``stderr``.
+    """
+    command = _program(base_url, api_key, *arguments)
+    parameters = StdioServerParameters(command=command[0], args=command[1:])
+    with anyio.fail_after(PROCESS_TIMEOUT), stderr.open("w") as errlog:
+        async with (
+            stdio_client(parameters, errlog=errlog) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            yield session
+
+
+@asynccontextmanager
+async def proxy_process_over_sse(
+    base_url: str,
+    *,
+    host: str = "127.0.0.1",
+    api_key: str = "test-key",
+    stderr: Path,
+) -> AsyncIterator[ClientSession]:
+    """Start the program with ``--transport sse`` and yield a client session.
+
+    The program is told to listen on ``host``, an IPv4 or IPv6 address, and on
+    a port that was free a moment before the process starts.
+    """
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family) as probe:
+        probe.bind((host, 0))
+        port = probe.getsockname()[1]
+    url = f"http://[{host}]:{port}/sse" if ":" in host else f"http://{host}:{port}/sse"
+    command = _program(
+        base_url, api_key, "--transport", "sse", "--host", host, "--port", str(port)
+    )
+    with anyio.fail_after(PROCESS_TIMEOUT), stderr.open("w") as errlog:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=errlog, stderr=errlog
+        )
+        try:
+            while True:
+                if process.poll() is not None:
+                    raise RuntimeError(
+                        f"The program exited with {process.returncode}: "
+                        f"{stderr.read_text()}"
+                    )
+                try:
+                    stream = await anyio.connect_tcp(host, port)
+                except OSError:
+                    await anyio.sleep(0.05)
+                else:
+                    await stream.aclose()
+                    break
+            async with (
+                sse_client(url) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                yield session
+        finally:
+            process.terminate()
             try:
-                async with (
-                    sse_client(f"http://127.0.0.1:{port}/sse") as (read, write),
-                    ClientSession(read, write) as session,
-                ):
-                    await handshake(session, era)
-                    yield session
-            finally:
-                servers[0].should_exit = True
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 class _AnyParams(types.RequestParams):
