@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import json
 import re
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -90,6 +92,40 @@ def content_bytes(read_result: dict[str, Any]) -> bytes:
     return base64.b64decode(content["blob"])
 
 
+def as_bytes(contents: dict[str, Any]) -> dict[str, bytes]:
+    """File contents as bytes, with text encoded as UTF-8."""
+    return {
+        path: content.encode("utf-8") if isinstance(content, str) else content
+        for path, content in contents.items()
+    }
+
+
+def catalog_of(contents: dict[str, Any]) -> SkillCatalog:
+    """A catalog of the skills made up of these files, keyed ``<skill>/<path>``."""
+    return SkillCatalog.from_files(as_bytes(contents))
+
+
+def write_files(root: Path, files: dict[str, bytes]) -> None:
+    for path, data in files.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+def load_sync_script() -> ModuleType:
+    """Import scripts/sync_skills.py, which is not part of the package."""
+    spec = importlib.util.spec_from_file_location(
+        "sync_skills", REPO_ROOT / "scripts" / "sync_skills.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+sync_skills = load_sync_script()
+
+
 @pytest.fixture
 def remote() -> FakeRemote:
     return FakeRemote()
@@ -102,13 +138,9 @@ class TestBundle:
         assert len(skill_uris()) >= 1
 
     def test_source_record_names_the_pinned_revision(self) -> None:
-        pin = [
-            line.split("#", 1)[0].strip()
-            for line in (REPO_ROOT / "SKILLS_REVISION").read_text().splitlines()
-        ]
         source = json.loads((BUNDLE_DIR / "SOURCE.json").read_text())
         assert source["repository"] == "https://github.com/deepgram/skills"
-        assert [source["revision"]] == [line for line in pin if line]
+        assert source["revision"] == sync_skills.pinned_revision()
 
     def test_files_are_unchanged_since_they_were_synced(self) -> None:
         """Fails if a bundled file was edited, added or removed by hand."""
@@ -142,26 +174,16 @@ class TestBundle:
 
 
 class TestCatalogLoading:
-    """Loading rules, exercised on small skills written to a temp directory."""
+    """The rules for a skill, exercised on small skills given as file contents."""
 
-    @staticmethod
-    def write(root: Path, files: dict[str, bytes | str]) -> None:
-        for path, content in files.items():
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            data = content.encode("utf-8") if isinstance(content, str) else content
-            target.write_bytes(data)
-
-    def test_loads_a_skill_with_supporting_files(self, tmp_path: Path) -> None:
-        self.write(
-            tmp_path,
+    def test_loads_a_skill_with_supporting_files(self) -> None:
+        (skill,) = catalog_of(
             {
                 "refunds/SKILL.md": "---\nname: refunds\ndescription: Refund people\n---\n# Refunds\n",
                 "refunds/examples/email.md": "Dear customer\n",
                 "refunds/scripts/run.py": "print('hi')\n",
-            },
-        )
-        (skill,) = SkillCatalog.load(tmp_path).skills
+            }
+        ).skills
         assert skill.uri == "skill://refunds/SKILL.md"
         assert [file.uri for file in skill.files] == [
             "skill://refunds/SKILL.md",
@@ -170,9 +192,8 @@ class TestCatalogLoading:
         ]
         assert skill.files[0].mime_type == "text/markdown"
 
-    def test_frontmatter_passes_through_unchanged(self, tmp_path: Path) -> None:
-        self.write(
-            tmp_path,
+    def test_frontmatter_passes_through_unchanged(self) -> None:
+        (skill,) = catalog_of(
             {
                 "refunds/SKILL.md": (
                     "---\n"
@@ -188,9 +209,8 @@ class TestCatalogLoading:
                     "---\n"
                     "Body\n"
                 )
-            },
-        )
-        (skill,) = SkillCatalog.load(tmp_path).skills
+            }
+        ).skills
         assert skill.frontmatter == {
             "name": "refunds",
             "description": "Refund people politely.\n",
@@ -199,9 +219,7 @@ class TestCatalogLoading:
             "metadata": {"author": "example", "tags": ["a", "b"]},
         }
 
-    def test_folded_description_on_the_last_line_keeps_its_newline(
-        self, tmp_path: Path
-    ) -> None:
+    def test_folded_description_on_the_last_line_keeps_its_newline(self) -> None:
         """Every bundled skill ends its frontmatter this way.
 
         The MCP conformance suite, and any host that parses with a YAML 1.2
@@ -209,11 +227,9 @@ class TestCatalogLoading:
         without it fails the host's frontmatter comparison, and the host then
         refuses to load the skill.
         """
-        self.write(
-            tmp_path,
-            {"a/SKILL.md": "---\nname: a\ndescription: >\n  One\n  two.\n---\nBody\n"},
-        )
-        (skill,) = SkillCatalog.load(tmp_path).skills
+        (skill,) = catalog_of(
+            {"a/SKILL.md": "---\nname: a\ndescription: >\n  One\n  two.\n---\nBody\n"}
+        ).skills
         assert skill.frontmatter == {"name": "a", "description": "One two.\n"}
 
     @pytest.mark.parametrize(
@@ -249,94 +265,59 @@ class TestCatalogLoading:
         ],
     )
     def test_frontmatter_values_are_read_as_yaml_1_2(
-        self, tmp_path: Path, value: str, expected: object
+        self, value: str, expected: object
     ) -> None:
         """A host compares its own parse with the entry and refuses a mismatch.
 
         The expected values are what the JavaScript ``yaml`` library, which the
         MCP conformance suite uses, gives for the same text.
         """
-        self.write(
-            tmp_path,
-            {"a/SKILL.md": f"---\nname: a\ndescription: b\nextra: {value}\n---\n"},
-        )
-        (skill,) = SkillCatalog.load(tmp_path).skills
+        (skill,) = catalog_of(
+            {"a/SKILL.md": f"---\nname: a\ndescription: b\nextra: {value}\n---\n"}
+        ).skills
         assert skill.frontmatter["extra"] == expected
         assert type(skill.frontmatter["extra"]) is type(expected)
 
-    def test_a_boolean_looking_key_stays_a_string(self, tmp_path: Path) -> None:
-        self.write(
-            tmp_path,
-            {"a/SKILL.md": "---\nname: a\ndescription: b\non: push\n---\n"},
-        )
-        (skill,) = SkillCatalog.load(tmp_path).skills
+    def test_a_boolean_looking_key_stays_a_string(self) -> None:
+        (skill,) = catalog_of(
+            {"a/SKILL.md": "---\nname: a\ndescription: b\non: push\n---\n"}
+        ).skills
         assert skill.frontmatter == {"name": "a", "description": "b", "on": "push"}
 
-    def test_serves_only_the_listed_files(self, tmp_path: Path) -> None:
-        """Files that appear in an installed copy are not part of the skill."""
-        self.write(
-            tmp_path,
-            {
-                "a/SKILL.md": "---\nname: a\ndescription: b\n---\n",
-                "a/scripts/run.py": "print('hi')\n",
-                "a/scripts/__pycache__/run.cpython-312.pyc": b"\x00compiled",
-                "a/.DS_Store": b"\x00",
-                "stray/notes.md": "not a skill",
-                "SOURCE.json": "{}",
-            },
-        )
-        catalog = SkillCatalog.load(tmp_path, only=["a/SKILL.md", "a/scripts/run.py"])
-        assert [file.uri for file in catalog.files] == [
-            "skill://a/SKILL.md",
-            "skill://a/scripts/run.py",
-        ]
-
-    @pytest.mark.parametrize("listed", ["a/gone.md", "a", "b/SKILL.md"])
-    def test_rejects_a_listed_file_that_is_missing(
-        self, tmp_path: Path, listed: str
-    ) -> None:
-        self.write(tmp_path, {"a/SKILL.md": "---\nname: a\ndescription: b\n---\n"})
-        with pytest.raises(ValueError, match="is missing"):
-            SkillCatalog.load(tmp_path, only=["a/SKILL.md", listed])
-
-    def test_digest_and_size_cover_the_raw_bytes(self, tmp_path: Path) -> None:
+    def test_digest_and_size_cover_the_raw_bytes(self) -> None:
         body = "---\nname: a\ndescription: b\n---\nCafé ☕\r\n"
-        self.write(tmp_path, {"a/SKILL.md": body})
-        (skill,) = SkillCatalog.load(tmp_path).skills
+        (skill,) = catalog_of({"a/SKILL.md": body}).skills
         raw = body.encode("utf-8")
         assert skill.entry()["resources"] == [
             {"uri": "skill://a/SKILL.md", "digest": digest(raw), "size": len(raw)}
         ]
 
-    def test_a_file_that_is_not_utf8_has_no_text(self, tmp_path: Path) -> None:
-        self.write(
-            tmp_path,
+    def test_a_file_that_is_not_utf8_has_no_text(self) -> None:
+        (skill,) = catalog_of(
             {
                 "a/SKILL.md": "---\nname: a\ndescription: b\n---\n",
                 "a/assets/logo.png": b"\x89PNG\r\n\x1a\n\xff\xfe",
-            },
-        )
-        (skill,) = SkillCatalog.load(tmp_path).skills
+            }
+        ).skills
         logo = skill.files[1]
         assert logo.text is None
         assert logo.mime_type == "image/png"
         assert logo.size == 10
 
-    def test_file_names_are_percent_encoded_in_uris(self, tmp_path: Path) -> None:
-        self.write(
-            tmp_path,
+    def test_file_names_are_percent_encoded_in_uris(self) -> None:
+        (skill,) = catalog_of(
             {
                 "a/SKILL.md": "---\nname: a\ndescription: b\n---\n",
                 "a/my notes.md": "x",
-            },
-        )
-        (skill,) = SkillCatalog.load(tmp_path).skills
+            }
+        ).skills
         assert skill.files[1].uri == "skill://a/my%20notes.md"
 
     @pytest.mark.parametrize(
         ("files", "message"),
         [
             ({"a/notes.md": "x"}, "no SKILL.md"),
+            ({"notes.md": "x"}, "not in a skill directory"),
             ({"a/SKILL.md": "# No frontmatter\n"}, "does not start with frontmatter"),
             ({"a/SKILL.md": "---\n- one\n---\n"}, "not a mapping"),
             ({"a/SKILL.md": "---\nname: a\n---\n"}, "no string 'description'"),
@@ -364,11 +345,114 @@ class TestCatalogLoading:
         ],
     )
     def test_rejects_a_skill_that_breaks_the_specification(
-        self, tmp_path: Path, files: dict[str, str], message: str
+        self, files: dict[str, str], message: str
     ) -> None:
-        self.write(tmp_path, dict(files))
         with pytest.raises(ValueError, match=message):
+            catalog_of(files)
+
+
+class TestBundleDirectory:
+    """Loading a bundle from disk: the directory the sync script writes."""
+
+    SKILL_MD = "---\nname: a\ndescription: b\n---\n"
+
+    def test_serves_only_the_files_the_bundle_records(self, tmp_path: Path) -> None:
+        """Files that appear in an installed copy are not part of the skill."""
+        recorded = {"a/SKILL.md": self.SKILL_MD, "a/scripts/run.py": "print('hi')\n"}
+        write_files(
+            tmp_path,
+            as_bytes(
+                {
+                    **recorded,
+                    "a/scripts/__pycache__/run.cpython-312.pyc": b"\x00compiled",
+                    "a/.DS_Store": b"\x00",
+                    "stray/notes.md": "not a skill",
+                    "SOURCE.json": json.dumps({"files": dict.fromkeys(recorded, "")}),
+                }
+            ),
+        )
+        catalog = SkillCatalog.load(tmp_path)
+        assert [file.uri for file in catalog.files] == [
+            "skill://a/SKILL.md",
+            "skill://a/scripts/run.py",
+        ]
+
+    @pytest.mark.parametrize("recorded", ["a/gone.md", "a", "b/SKILL.md"])
+    def test_rejects_a_recorded_file_that_is_missing(
+        self, tmp_path: Path, recorded: str
+    ) -> None:
+        source = {"files": {"a/SKILL.md": "", recorded: ""}}
+        write_files(
+            tmp_path,
+            as_bytes({"a/SKILL.md": self.SKILL_MD, "SOURCE.json": json.dumps(source)}),
+        )
+        with pytest.raises(ValueError, match="is missing"):
             SkillCatalog.load(tmp_path)
+
+    @pytest.mark.parametrize("source", ["{}", "[]", '{"files": []}'])
+    def test_rejects_a_source_record_that_lists_no_files(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        write_files(tmp_path, as_bytes({"SOURCE.json": source}))
+        with pytest.raises(ValueError, match="does not list the bundle's files"):
+            SkillCatalog.load(tmp_path)
+
+
+class TestSyncScript:
+    """scripts/sync_skills.py, without the download."""
+
+    REVISION = "0123456789abcdef0123456789abcdef01234567"
+    FILES = as_bytes(
+        {
+            "a/SKILL.md": "---\nname: a\ndescription: b\n---\n",
+            "a/references/more.md": "More\n",
+            "b/SKILL.md": "---\nname: b\ndescription: c\n---\n",
+        }
+    )
+
+    def test_the_catalog_loads_the_bundle_the_script_builds(
+        self, tmp_path: Path
+    ) -> None:
+        write_files(tmp_path, sync_skills.build_bundle(self.REVISION, self.FILES))
+        catalog = SkillCatalog.load(tmp_path)
+        assert {file.uri: file.data for file in catalog.files} == {
+            f"skill://{path}": data for path, data in self.FILES.items()
+        }
+
+    def test_the_bundle_records_the_revision_and_every_digest(self) -> None:
+        bundle = sync_skills.build_bundle(self.REVISION, self.FILES)
+        assert sorted(bundle) == ["SOURCE.json", *sorted(self.FILES)]
+        assert json.loads(bundle["SOURCE.json"]) == {
+            "repository": "https://github.com/deepgram/skills",
+            "revision": self.REVISION,
+            "files": {path: digest(data) for path, data in self.FILES.items()},
+        }
+
+    @pytest.mark.parametrize(
+        ("files", "message"),
+        [
+            (
+                {"a/SKILL.md": "---\nname: other\ndescription: b\n---\n"},
+                "does not match",
+            ),
+            ({"a/SKILL.md": "---\nname: a\n---\n"}, "no string 'description'"),
+            ({"c/notes.md": "x"}, "no SKILL.md"),
+            ({"README.md": "x"}, "not in a skill directory"),
+        ],
+    )
+    def test_refuses_skills_the_server_would_not_serve(
+        self, files: dict[str, str], message: str
+    ) -> None:
+        """A bad pin stops at the sync, before it replaces a working bundle."""
+        with pytest.raises(SystemExit, match=message):
+            sync_skills.build_bundle(self.REVISION, {**self.FILES, **as_bytes(files)})
+
+    def test_the_bundled_copy_is_what_the_script_writes(self) -> None:
+        """The whole directory, SOURCE.json included, byte for byte."""
+        on_disk = sync_skills.bundled_files()
+        skills = {path: d for path, d in on_disk.items() if path != "SOURCE.json"}
+        revision = sync_skills.pinned_revision()
+        assert sync_skills.build_bundle(revision, skills) == on_disk
 
 
 @pytest.mark.parametrize("era", ERAS)

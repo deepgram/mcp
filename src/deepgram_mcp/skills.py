@@ -25,7 +25,7 @@ import hashlib
 import json
 import mimetypes
 import re
-from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import resources
 from typing import TYPE_CHECKING, Any, Literal
@@ -54,8 +54,8 @@ CACHE_SCOPE: Literal["public", "private"] = "public"
 
 INVALID_PARAMS = -32602
 
-# Written next to the bundled skills by scripts/sync_skills.py. It lists every
-# file that was copied from deepgram/skills.
+# Written next to the bundled skills by scripts/sync_skills.py. Its "files"
+# object has one key for every file that was copied from deepgram/skills.
 SOURCE_FILE = "SOURCE.json"
 
 # The frontmatter block, including the line break that ends its last line. A
@@ -127,44 +127,59 @@ class SkillCatalog:
 
     @classmethod
     def bundled(cls) -> SkillCatalog:
-        """Load the skills that ship inside this package.
-
-        Only the files recorded in SOURCE.json are served. Anything else found
-        in the installed directory is not part of deepgram/skills: pip, for
-        one, writes a ``__pycache__`` next to any Python file it installs.
-        """
-        root = resources.files("deepgram_mcp") / "bundled_skills"
-        source = json.loads((root / SOURCE_FILE).read_text(encoding="utf-8"))
-        return cls.load(root, only=source["files"])
+        """Load the skills that ship inside this package."""
+        return cls.load(resources.files("deepgram_mcp") / "bundled_skills")
 
     @classmethod
-    def load(cls, root: Traversable, only: Iterable[str] | None = None) -> SkillCatalog:
-        """Load the skills under ``root``, one per directory.
+    def load(cls, root: Traversable) -> SkillCatalog:
+        """Load a bundle: the directory ``scripts/sync_skills.py`` writes.
 
-        Args:
-            root: The directory that holds the skill directories.
-            only: The files to serve, as ``<skill>/<path>`` with ``/``
-                separators. When given, exactly these files are read and any
-                other file under ``root`` is ignored. When omitted, every file
-                in every directory under ``root`` is served.
+        Only the files recorded in the bundle's SOURCE.json are served.
+        Anything else found under ``root`` is not part of deepgram/skills: pip,
+        for one, writes a ``__pycache__`` next to any Python file it installs.
 
         Raises:
-            ValueError: A skill breaks a rule of the specification, for example
-                its directory name differs from the name in its frontmatter, or
-                a file named in ``only`` does not exist.
+            OSError: SOURCE.json cannot be read, for example it does not exist.
+            ValueError: SOURCE.json is not JSON or does not list the bundle's
+                files, a recorded file does not exist, or a skill breaks a
+                rule of the specification (see ``from_files``).
         """
-        by_skill: dict[str, list[tuple[str, Traversable]]] = {}
-        if only is None:
-            for directory in root.iterdir():
-                if directory.is_dir():
-                    by_skill[directory.name] = _walk(directory, "")
-        else:
-            for listed in only:
-                skill_name, _, path = listed.partition("/")
-                entry = root.joinpath(*listed.split("/"))
-                if not path or not entry.is_file():
-                    raise ValueError(f"Skill file {listed!r} is missing")
-                by_skill.setdefault(skill_name, []).append((path, entry))
+        source = json.loads((root / SOURCE_FILE).read_text(encoding="utf-8"))
+        recorded = source.get("files") if isinstance(source, dict) else None
+        if not isinstance(recorded, dict):
+            raise ValueError(f"{SOURCE_FILE} does not list the bundle's files")
+        files: dict[str, bytes] = {}
+        for listed in recorded:
+            entry = root.joinpath(*listed.split("/"))
+            if not entry.is_file():
+                raise ValueError(f"Skill file {listed!r} is missing")
+            files[listed] = entry.read_bytes()
+        return cls.from_files(files)
+
+    @classmethod
+    def from_files(cls, files: Mapping[str, bytes]) -> SkillCatalog:
+        """Build a catalog from file contents, checking every skill.
+
+        This is the one place the rules for a skill are applied. The server
+        goes through it when it loads its bundle, and ``scripts/sync_skills.py``
+        goes through it before it writes one.
+
+        Args:
+            files: The content of every file, keyed by ``<skill>/<path>`` with
+                ``/`` separators.
+
+        Raises:
+            ValueError: A file is not inside a skill directory, or a skill
+                breaks a rule of the specification: for example it has no
+                SKILL.md, or its directory name differs from the name in its
+                frontmatter.
+        """
+        by_skill: dict[str, dict[str, bytes]] = {}
+        for location, data in files.items():
+            skill_name, _, path = location.partition("/")
+            if not skill_name or not path:
+                raise ValueError(f"Skill file {location!r} is not in a skill directory")
+            by_skill.setdefault(skill_name, {})[path] = data
         return cls([_load_skill(name, by_skill[name]) for name in sorted(by_skill)])
 
     def get_skill(self, uri: str) -> Skill | None:
@@ -178,19 +193,19 @@ class SkillCatalog:
         return list(self._files.values())
 
 
-def _load_skill(name: str, found: list[tuple[str, Traversable]]) -> Skill:
-    paths = sorted(found, key=lambda item: (item[0] != "SKILL.md", item[0]))
-    if not paths or paths[0][0] != "SKILL.md":
+def _load_skill(name: str, contents: Mapping[str, bytes]) -> Skill:
+    paths = sorted(contents, key=lambda path: (path != "SKILL.md", path))
+    if not paths or paths[0] != "SKILL.md":
         raise ValueError(f"Skill {name!r} has no SKILL.md")
 
     files = tuple(
         SkillFile(
             uri=_uri(name, path),
             path=path,
-            data=entry.read_bytes(),
+            data=contents[path],
             mime_type=_mime_type(path),
         )
-        for path, entry in paths
+        for path in paths
     )
     if len(files) > MAX_FILES_PER_SKILL:
         raise ValueError(f"Skill {name!r} has more than {MAX_FILES_PER_SKILL} files")
@@ -204,18 +219,6 @@ def _load_skill(name: str, found: list[tuple[str, Traversable]]) -> Skill:
             f"{frontmatter['name']!r}"
         )
     return Skill(uri=files[0].uri, frontmatter=frontmatter, files=files)
-
-
-def _walk(directory: Traversable, prefix: str) -> list[tuple[str, Traversable]]:
-    """Return every file under ``directory`` with its ``/``-separated path."""
-    found: list[tuple[str, Traversable]] = []
-    for entry in directory.iterdir():
-        path = f"{prefix}{entry.name}"
-        if entry.is_dir():
-            found.extend(_walk(entry, f"{path}/"))
-        elif entry.is_file():
-            found.append((path, entry))
-    return found
 
 
 def _uri(skill_name: str, path: str) -> str:

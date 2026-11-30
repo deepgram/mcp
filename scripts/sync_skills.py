@@ -14,6 +14,11 @@ replaces the bundled copy with the archive's skills/ directory, and writes
 SOURCE.json next to the skills, recording the revision and the SHA-256 digest
 of every file. The unit tests compare the bundled files with SOURCE.json, so a
 hand edit or a pin that was bumped without running this script fails the tests.
+
+Before anything is written, the skills are loaded the way the server loads
+them. If the server would refuse one, the script stops and the bundled copy
+stays as it was. This is why the script imports the package: run it with
+``uv run`` as shown above.
 """
 
 from __future__ import annotations
@@ -29,11 +34,12 @@ import tarfile
 import urllib.request
 from pathlib import Path, PurePosixPath
 
+from deepgram_mcp.skills import SOURCE_FILE, SkillCatalog
+
 REPOSITORY = "deepgram/skills"
 ROOT = Path(__file__).resolve().parent.parent
 REVISION_FILE = ROOT / "SKILLS_REVISION"
 BUNDLE_DIR = ROOT / "src" / "deepgram_mcp" / "bundled_skills"
-SOURCE_FILE = "SOURCE.json"
 
 
 def pinned_revision() -> str:
@@ -71,14 +77,20 @@ def fetch_skills(revision: str) -> dict[str, bytes]:
 
     if not files:
         raise SystemExit(f"No skills/ directory found in {REPOSITORY}@{revision}")
-    for path in files:
-        skill = path.split("/", 1)[0]
-        if f"{skill}/SKILL.md" not in files:
-            raise SystemExit(f"skills/{skill} has no SKILL.md at {revision}")
     return files
 
 
-def source_record(revision: str, files: dict[str, bytes]) -> str:
+def build_bundle(revision: str, files: dict[str, bytes]) -> dict[str, bytes]:
+    """Return every file of the bundle for these skills, SOURCE.json included.
+
+    Exits without a bundle if the server would refuse to serve the skills.
+    """
+    try:
+        SkillCatalog.from_files(files)
+    except ValueError as exc:
+        raise SystemExit(
+            f"{REPOSITORY}@{revision} cannot be served, so nothing was changed: {exc}"
+        ) from exc
     record = {
         "repository": f"https://github.com/{REPOSITORY}",
         "revision": revision,
@@ -87,7 +99,8 @@ def source_record(revision: str, files: dict[str, bytes]) -> str:
             for path in sorted(files)
         },
     }
-    return json.dumps(record, indent=2) + "\n"
+    source = json.dumps(record, indent=2) + "\n"
+    return {**files, SOURCE_FILE: source.encode("utf-8")}
 
 
 def bundled_files() -> dict[str, bytes]:
@@ -112,10 +125,7 @@ def main() -> int:
 
     revision = pinned_revision()
     files = fetch_skills(revision)
-    expected = {
-        **files,
-        SOURCE_FILE: source_record(revision, files).encode("utf-8"),
-    }
+    expected = build_bundle(revision, files)
     skills = sorted({path.split("/", 1)[0] for path in files})
     summary = f"{len(skills)} skills, {len(files)} files, {REPOSITORY}@{revision}"
 

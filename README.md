@@ -31,6 +31,8 @@ The skills are a copy of [deepgram/skills](https://github.com/deepgram/skills) a
    uv run python scripts/sync_skills.py
    ```
 
+   The script loads the new skills the way the server does before it writes anything. If the server could not serve one of them, it stops, says why, and leaves the copy as it was.
+
 3. Run the tests and commit `SKILLS_REVISION` together with the regenerated files:
 
    ```bash
