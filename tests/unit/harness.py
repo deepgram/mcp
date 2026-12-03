@@ -8,6 +8,8 @@ way a client reaches it:
   the server it builds on in-memory streams. Most tests use it: it is fast and
   runs everything except the wire formats.
 - ``proxy_over_sse`` serves the same server over SSE on a loopback port.
+- ``sse_http_client`` sends single HTTP requests to that SSE app, for the
+  requests it refuses.
 - ``proxy_process_over_stdio`` and ``proxy_process_over_sse`` start the
   installed program as a real process, which connects to the fake remote over
   real HTTP. A few tests use them to cover what the others skip: the command
@@ -25,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx2
 import mcp.types as types
 import uvicorn
 from mcp.client.session import ClientSession
@@ -274,6 +277,23 @@ def _program(base_url: str, api_key: str, *arguments: str) -> list[str]:
         api_key,
         *arguments,
     ]
+
+
+@asynccontextmanager
+async def sse_http_client(remote: FakeRemote) -> AsyncIterator[httpx2.AsyncClient]:
+    """Yield an HTTP client that calls the proxy's SSE app in this process.
+
+    Use it for requests the app answers at once, such as the ones it refuses.
+    An SSE response cannot be streamed this way: see ``proxy_over_sse``.
+    """
+    with anyio.fail_after(TIMEOUT):
+        async with remote.session() as remote_session:
+            server = await build_server(remote_session)
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=sse_app(server)),
+                base_url="http://127.0.0.1:8000",
+            ) as client:
+                yield client
 
 
 @asynccontextmanager

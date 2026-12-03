@@ -8,6 +8,7 @@ the SDK that breaks the proxy breaks these tests too. See ``harness.py``.
 from __future__ import annotations
 
 import socket
+import uuid
 from importlib.metadata import version
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from .harness import (
     proxy_process_over_sse,
     proxy_process_over_stdio,
     request,
+    sse_http_client,
 )
 
 ERAS = ["legacy", "modern"]
@@ -159,6 +161,58 @@ class TestProxyOverSse:
         assert result.content == [
             types.TextContent(type="text", text="results for nova-3")
         ]
+
+
+class TestSseAnswersThisMachineOnly:
+    """The SSE server has no authentication, so it must refuse other callers.
+
+    A web page can point a host name of its own at 127.0.0.1 and reach a local
+    server from the browser. Those requests name that host and that origin.
+    """
+
+    @staticmethod
+    def message_url() -> str:
+        # A session the server never opened: a request that gets past the
+        # Host and Origin checks is answered 404 by the session lookup.
+        return f"/messages?session_id={uuid.uuid4().hex}"
+
+    @pytest.mark.parametrize("host", ["127.0.0.1:8000", "localhost:9000", "[::1]:8000"])
+    async def test_accepts_the_names_of_this_machine_on_any_port(
+        self, remote: FakeRemote, host: str
+    ) -> None:
+        async with sse_http_client(remote) as client:
+            response = await client.post(
+                self.message_url(),
+                json={},
+                headers={"Host": host, "Origin": f"http://{host}"},
+            )
+        assert response.status_code == 404
+
+    @pytest.mark.parametrize(
+        "host", ["evil.example", "evil.example:8000", "192.168.1.20:8000"]
+    )
+    async def test_refuses_any_other_host_name(
+        self, remote: FakeRemote, host: str
+    ) -> None:
+        async with sse_http_client(remote) as client:
+            opened = await client.get("/sse", headers={"Host": host})
+            posted = await client.post(
+                self.message_url(), json={}, headers={"Host": host}
+            )
+        assert (opened.status_code, posted.status_code) == (421, 421)
+
+    @pytest.mark.parametrize(
+        "origin", ["https://evil.example", "http://evil.example:8000", "null"]
+    )
+    async def test_refuses_a_web_page_from_another_origin(
+        self, remote: FakeRemote, origin: str
+    ) -> None:
+        async with sse_http_client(remote) as client:
+            opened = await client.get("/sse", headers={"Origin": origin})
+            posted = await client.post(
+                self.message_url(), json={}, headers={"Origin": origin}
+            )
+        assert (opened.status_code, posted.status_code) == (403, 403)
 
 
 class TestRunProxy:

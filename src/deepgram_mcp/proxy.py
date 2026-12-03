@@ -220,15 +220,40 @@ def sse_app(server: Server[Any]) -> Starlette:
 
     ``GET /sse`` opens a connection and ``POST /messages`` carries the client's
     messages. Each connection runs the server on its own pair of streams.
+
+    The app has no authentication, so it answers this machine only. A request
+    whose ``Host`` header is not a loopback name gets 421, and one whose
+    ``Origin`` header is not a loopback origin gets 403.
     """
     from mcp.server.sse import SseServerTransport
+    from mcp.server.transport_security import (
+        TransportSecurityMiddleware,
+        TransportSecuritySettings,
+    )
     from starlette.applications import Starlette
+    from starlette.requests import Request
     from starlette.routing import Route
 
-    sse = SseServerTransport("/messages")
+    # A web page can point a host name of its own at 127.0.0.1 (DNS rebinding)
+    # and so reach a local server from the browser. Its requests still carry
+    # that host name and the page's origin, and are refused by them.
+    local = ["127.0.0.1", "localhost", "[::1]"]
+    this_machine_only = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[f"{name}:*" for name in local],
+        allowed_origins=[f"http://{name}:*" for name in local],
+    )
+    sse = SseServerTransport("/messages", security_settings=this_machine_only)
+    security = TransportSecurityMiddleware(this_machine_only)
     init_options = server.create_initialization_options()
 
     async def handle_sse(scope: Scope, receive: Receive, send: Send) -> None:
+        # connect_sse makes the same check, but it answers a refused request
+        # and then raises, which the HTTP server logs as a crash. Refuse here.
+        refusal = await security.validate_request(Request(scope, receive))
+        if refusal is not None:
+            await refusal(scope, receive, send)
+            return
         async with sse.connect_sse(scope, receive, send) as (read, write):
             await server.run(read, write, init_options)
 

@@ -130,6 +130,8 @@ deepgram-mcp --api-key your_api_key_here
 deepgram-mcp --transport sse --port 8000
 ```
 
+The SSE server has no authentication, so it answers requests from this machine only. A request must be addressed to `localhost`, `127.0.0.1` or `[::1]`, and a request from a web page must come from one of those origins. Any other `Host` header is refused with 421 and any other `Origin` header with 403, also when the server listens on another address with `--host`.
+
 ### Options
 
 | Flag | Default | Description |
