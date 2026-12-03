@@ -1,0 +1,4 @@
+# Vendored from deepgram/skills by scripts/sync_skills.py. The files are served
+# byte for byte and their digests are recorded, so Git must not convert line
+# endings on checkout.
+src/deepgram_mcp/bundled_skills/** -text linguist-vendored
