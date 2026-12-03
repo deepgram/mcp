@@ -12,7 +12,7 @@ The revision to copy is the commit in the SKILLS_REVISION file at the root of
 this repository. The script downloads that commit's archive from GitHub,
 replaces the bundled copy with the archive's skills/ directory, and writes
 SOURCE.json next to the skills, recording the revision and the SHA-256 digest
-of every file. The unit tests compare the bundled files with SOURCE.json, so a
+of every file. The skills named in EXCLUDED_SKILLS are left out of the copy. The unit tests compare the bundled files with SOURCE.json, so a
 hand edit or a pin that was bumped without running this script fails the tests.
 
 Before anything is written, the skills are loaded the way the server loads
@@ -40,6 +40,15 @@ REPOSITORY = "deepgram/skills"
 ROOT = Path(__file__).resolve().parent.parent
 REVISION_FILE = ROOT / "SKILLS_REVISION"
 BUNDLE_DIR = ROOT / "src" / "deepgram_mcp" / "bundled_skills"
+
+# Skills in deepgram/skills that this package does not serve.
+EXCLUDED_SKILLS = frozenset(
+    {
+        # Tells the agent to install a Deepgram MCP server. An agent that gets
+        # the skill from this server is already connected to one.
+        "setup-mcp",
+    }
+)
 
 
 def pinned_revision() -> str:
@@ -78,6 +87,27 @@ def fetch_skills(revision: str) -> dict[str, bytes]:
     if not files:
         raise SystemExit(f"No skills/ directory found in {REPOSITORY}@{revision}")
     return files
+
+
+def without_excluded(files: dict[str, bytes]) -> dict[str, bytes]:
+    """Return the files without those of the skills in EXCLUDED_SKILLS.
+
+    Exits if an excluded skill is not among the files. A skill that was
+    renamed upstream would otherwise be bundled again without anyone noticing.
+    """
+    found = {path.split("/", 1)[0] for path in files}
+    missing = sorted(EXCLUDED_SKILLS - found)
+    if missing:
+        raise SystemExit(
+            f"EXCLUDED_SKILLS names skills that {REPOSITORY} does not have: "
+            f"{', '.join(missing)}. Remove them from the list, or name the "
+            "skills that replaced them."
+        )
+    return {
+        path: data
+        for path, data in files.items()
+        if path.split("/", 1)[0] not in EXCLUDED_SKILLS
+    }
 
 
 def build_bundle(revision: str, files: dict[str, bytes]) -> dict[str, bytes]:
@@ -124,7 +154,7 @@ def main() -> int:
     args = parser.parse_args()
 
     revision = pinned_revision()
-    files = fetch_skills(revision)
+    files = without_excluded(fetch_skills(revision))
     expected = build_bundle(revision, files)
     skills = sorted({path.split("/", 1)[0] for path in files})
     summary = f"{len(skills)} skills, {len(files)} files, {REPOSITORY}@{revision}"

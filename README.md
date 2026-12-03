@@ -24,6 +24,8 @@ The extension is specified for MCP protocol revision 2026-07-28, and the server 
 
 The skills are a copy of [deepgram/skills](https://github.com/deepgram/skills) at one commit. They live in `src/deepgram_mcp/bundled_skills/` and are generated: do not edit them here. Change a skill in deepgram/skills, then bump the copy.
 
+One skill is left out of the copy: `setup-mcp`, which tells an agent to install a Deepgram MCP server. An agent that gets its skills from this server is already connected to one. The skills that are left out are listed as `EXCLUDED_SKILLS` in [`scripts/sync_skills.py`](./scripts/sync_skills.py).
+
 1. Put the new commit SHA in [`SKILLS_REVISION`](./SKILLS_REVISION). Use the full 40-character SHA of a commit on deepgram/skills, usually the one a release tag points to.
 2. Regenerate the copy:
 

@@ -22,7 +22,6 @@
     "self-hosted/references/hardware.md": "sha256:c9df7cdc64d642bf1a22340a27e408cfa82286b5b2441f3da1b0fc6b6afcf350",
     "self-hosted/references/kubernetes.md": "sha256:79d32df3a96eb4865a579966da18f6a87d8537769a5f14a5efcf7296274ba6bd",
     "self-hosted/references/sagemaker.md": "sha256:5358eb38df4e867df5a397c18d5b7191913ffb2c5f71ee155b2bf2f14d044861",
-    "setup-mcp/SKILL.md": "sha256:5e0be215b72e01088131ec82c0b58ead08d8f5c69d7b741b49f8a184dffbf088",
     "speech-to-text/SKILL.md": "sha256:77344471dd432a3e81b552ffc20ac2c22d84dfc7e5ef427bc46bcdf890ad5090",
     "starters/SKILL.md": "sha256:90e4fb3330d6a9051f880d1e97b28055560d791cf702a0666c92e38508749832",
     "text-intelligence/SKILL.md": "sha256:defe700597b803b4bc12c7831eed563f4cfcb845ebc79583b3e7d1c2158ba6d6",

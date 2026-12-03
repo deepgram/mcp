@@ -447,6 +447,25 @@ class TestSyncScript:
         with pytest.raises(SystemExit, match=message):
             sync_skills.build_bundle(self.REVISION, {**self.FILES, **as_bytes(files)})
 
+    def test_leaves_out_the_excluded_skills(self) -> None:
+        excluded = sorted(sync_skills.EXCLUDED_SKILLS)
+        assert excluded, "this test needs at least one excluded skill"
+        files = {
+            **self.FILES,
+            **as_bytes({f"{name}/SKILL.md": "x" for name in excluded}),
+            **as_bytes({f"{excluded[0]}/references/more.md": "x"}),
+        }
+        assert sync_skills.without_excluded(files) == self.FILES
+
+    def test_refuses_an_excluded_skill_the_repository_does_not_have(self) -> None:
+        """A renamed skill must not come back into the bundle unnoticed."""
+        with pytest.raises(SystemExit, match="EXCLUDED_SKILLS"):
+            sync_skills.without_excluded(self.FILES)
+
+    def test_the_bundled_copy_has_no_excluded_skill(self) -> None:
+        bundled = {path.split("/", 1)[0] for path in sync_skills.bundled_files()}
+        assert bundled.isdisjoint(sync_skills.EXCLUDED_SKILLS)
+
     def test_the_bundled_copy_is_what_the_script_writes(self) -> None:
         """The whole directory, SOURCE.json included, byte for byte."""
         on_disk = sync_skills.bundled_files()
