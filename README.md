@@ -2,7 +2,7 @@
 
 Deepgram's [Model Context Protocol](https://modelcontextprotocol.io) server — gives AI editors (Claude Code, Cursor, Windsurf, and others) direct access to Deepgram's speech, transcription, and audio intelligence tools. It also serves Deepgram's [agent skills](#skills) to clients that support skills over MCP.
 
-**Standalone package.** Install `deepgram-mcp` directly if you want just the MCP server without the full CLI suite. If you already use the [Deepgram CLI](https://github.com/deepgram/cli) (`pip install deepctl`), `deepgram-mcp` is included as a dependency and the `dg mcp` command wraps it — no separate install needed.
+**Standalone package.** `deepgram-mcp` is separate from the [Deepgram CLI](https://github.com/deepgram/cli). The CLI's `dg mcp` command runs its own copy of this proxy, which serves the documentation search tool and not the skills. To get the skills, install `deepgram-mcp`.
 
 ## Why deepgram-mcp is different
 
@@ -56,8 +56,10 @@ export DEEPGRAM_API_KEY=your_api_key_here
 ## Installation
 
 ```bash
-pip install deepgram-mcp
+pipx install deepgram-mcp    # or: uv tool install deepgram-mcp
 ```
+
+Both commands install `deepgram-mcp` in its own environment. `pip install deepgram-mcp` also works, but not in an environment that holds the Deepgram CLI: `deepgram-mcp` needs MCP SDK 2.3 or newer, and the CLI (`deepctl` 0.5.0 and older) needs an MCP SDK below 2.0. Installed together with `pip`, `dg mcp` stops working.
 
 ## Editor setup
 
@@ -163,11 +165,10 @@ asyncio.run(run_proxy(
 
 ## Deepgram CLI
 
-If you use the [Deepgram CLI](https://github.com/deepgram/cli), `dg mcp` wraps this package and handles authentication automatically:
+The [Deepgram CLI](https://github.com/deepgram/cli) has its own `dg mcp` command. It runs the CLI's own copy of this proxy over stdio, with your API key from `dg login` or `DEEPGRAM_API_KEY`. It serves the documentation search tool and not the skills.
 
 ```bash
 dg mcp
-dg mcp --transport sse --port 8000
 ```
 
 ## License
