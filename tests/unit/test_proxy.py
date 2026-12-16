@@ -1,13 +1,48 @@
-"""Tests for deepgram_mcp.proxy."""
+"""Tests for deepgram_mcp.proxy.
+
+A real MCP client talks to the real proxy, with ``FakeRemote`` standing in for
+Deepgram's remote server. Nothing from the MCP SDK is mocked, so a change in
+the SDK that breaks the proxy breaks these tests too. See ``harness.py``.
+"""
 
 from __future__ import annotations
 
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+import socket
+import uuid
+from importlib.metadata import version
+from pathlib import Path
 
+import mcp.types as types
 import pytest
 
-from deepgram_mcp.proxy import DEFAULT_BASE_URL, _run_sse_server, run_proxy
+from deepgram_mcp.proxy import DEFAULT_BASE_URL, run_proxy
+
+from .harness import (
+    FakeRemote,
+    proxy_in_memory,
+    proxy_over_sse,
+    proxy_process_over_sse,
+    proxy_process_over_stdio,
+    request,
+    sse_http_client,
+)
+
+ERAS = ["legacy", "modern"]
+
+
+def can_listen_on(host: str) -> bool:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        with socket.socket(family) as probe:
+            probe.bind((host, 0))
+    except OSError:
+        return False
+    return True
+
+
+@pytest.fixture
+def remote() -> FakeRemote:
+    return FakeRemote()
 
 
 class TestDefaultBaseUrl:
@@ -18,286 +53,234 @@ class TestDefaultBaseUrl:
         assert not DEFAULT_BASE_URL.endswith("/")
 
 
-class TestRunProxy:
-    async def test_constructs_correct_mcp_url(self, mcp_stack: dict[str, Any]) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url="https://api.dx.deepgram.com",
-            debug=False,
-        )
-        mcp_stack["streamablehttp_client"].assert_called_once_with(
-            url="https://api.dx.deepgram.com/kapa/mcp",
-            headers={"Authorization": "Token test-key"},
-        )
-
-    async def test_strips_trailing_slash_from_base_url(
-        self, mcp_stack: dict[str, Any]
+@pytest.mark.parametrize("era", ERAS)
+class TestToolProxying:
+    async def test_reports_package_name_and_version(
+        self, remote: FakeRemote, era: str
     ) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url="https://api.dx.deepgram.com/",
-            debug=False,
-        )
-        mcp_stack["streamablehttp_client"].assert_called_once_with(
-            url="https://api.dx.deepgram.com/kapa/mcp",
-            headers={"Authorization": "Token test-key"},
-        )
+        async with proxy_in_memory(remote, era=era) as session:
+            server_info = session.server_info
+        assert server_info is not None
+        assert server_info.name == "deepgram-mcp"
+        assert server_info.version == version("deepgram-mcp")
 
-    async def test_authorization_header_uses_token_scheme(
-        self, mcp_stack: dict[str, Any]
+    async def test_lists_the_remote_tools(self, remote: FakeRemote, era: str) -> None:
+        async with proxy_in_memory(remote, era=era) as session:
+            listed = (await session.list_tools()).tools
+        assert [tool.model_dump() for tool in listed] == [
+            tool.model_dump() for tool in remote.tools
+        ]
+
+    async def test_fetches_the_remote_tool_list_once(
+        self, remote: FakeRemote, era: str
     ) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="my-secret-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=False,
-        )
-        _, call_kwargs = mcp_stack["streamablehttp_client"].call_args
-        assert call_kwargs["headers"] == {"Authorization": "Token my-secret-key"}
+        async with proxy_in_memory(remote, era=era) as session:
+            await session.list_tools()
+            await session.list_tools()
+        assert remote.list_tools_requests == 1
 
-    async def test_initializes_remote_session(self, mcp_stack: dict[str, Any]) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=False,
-        )
-        mcp_stack["remote"].initialize.assert_awaited_once()
+    async def test_forwards_tool_calls(self, remote: FakeRemote, era: str) -> None:
+        async with proxy_in_memory(remote, era=era) as session:
+            result = await session.call_tool("search_docs", {"query": "nova-3"})
+        assert remote.calls == [("search_docs", {"query": "nova-3"})]
+        assert result.is_error is False
+        assert result.content == [
+            types.TextContent(type="text", text="results for nova-3")
+        ]
 
-    async def test_discovers_remote_tools(self, mcp_stack: dict[str, Any]) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=False,
-        )
-        mcp_stack["remote"].list_tools.assert_awaited_once()
-
-    async def test_debug_prints_connection_url(
-        self, mcp_stack: dict[str, Any], capsys: pytest.CaptureFixture[str]
+    async def test_forwards_structured_content(
+        self, remote: FakeRemote, era: str
     ) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=True,
-        )
+        async with proxy_in_memory(remote, era=era) as session:
+            result = await session.call_tool("search_docs", {"query": "nova-3"})
+        assert result.structured_content == {
+            "results": [
+                {"source_url": "https://example.test", "content": "results for nova-3"}
+            ]
+        }
+
+    async def test_forwards_a_remote_tool_error_as_an_error(
+        self, remote: FakeRemote, era: str
+    ) -> None:
+        async with proxy_in_memory(remote, era=era) as session:
+            result = await session.call_tool("always_fails", {})
+        assert result.is_error is True
+        assert result.content == [
+            types.TextContent(type="text", text="remote tool error")
+        ]
+
+    async def test_reports_a_rejected_call_as_a_tool_error(
+        self, remote: FakeRemote, era: str
+    ) -> None:
+        async with proxy_in_memory(remote, era=era) as session:
+            result = await session.call_tool("always_rejected", {})
+        assert result.is_error is True
+        assert len(result.content) == 1
+        assert isinstance(result.content[0], types.TextContent)
+        assert "remote rejected the call" in result.content[0].text
+
+
+class TestDebugOutput:
+    async def test_prints_the_tool_and_skill_names(
+        self, remote: FakeRemote, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        async with proxy_in_memory(remote, debug=True):
+            pass
         stderr = capsys.readouterr().err
-        assert "[DEBUG] Connecting to" in stderr
-        assert "kapa/mcp" in stderr
+        assert "[DEBUG] Remote tools: ['search_docs'," in stderr
+        assert "[DEBUG] Skills: ['api'," in stderr
 
-    async def test_debug_prints_tool_names(
-        self, mcp_stack: dict[str, Any], capsys: pytest.CaptureFixture[str]
+    async def test_prints_nothing_unless_asked(
+        self, remote: FakeRemote, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=True,
-        )
-        stderr = capsys.readouterr().err
-        assert "[DEBUG] Remote tools:" in stderr
-        assert "ask_deepgram" in stderr
-
-    async def test_no_debug_output_when_disabled(
-        self, mcp_stack: dict[str, Any], capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=False,
-        )
+        async with proxy_in_memory(remote):
+            pass
         assert capsys.readouterr().err == ""
 
-    async def test_stdio_transport_uses_stdio_server(
-        self, mcp_stack: dict[str, Any]
-    ) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=False,
-        )
-        mcp_stack["stdio_server"].assert_called_once()
 
-    async def test_stdio_transport_runs_local_server(
-        self, mcp_stack: dict[str, Any]
+@pytest.mark.parametrize("era", ERAS)
+class TestProxyOverSse:
+    async def test_reports_package_name_and_version(
+        self, remote: FakeRemote, era: str
     ) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=False,
-        )
-        mcp_stack["local"].run.assert_awaited_once()
+        async with proxy_over_sse(remote, era=era) as session:
+            server_info = session.server_info
+        assert server_info is not None
+        assert server_info.name == "deepgram-mcp"
+        assert server_info.version == version("deepgram-mcp")
 
-    async def test_sse_transport_does_not_use_stdio_server(
-        self, mcp_stack: dict[str, Any]
+    async def test_lists_the_remote_tools(self, remote: FakeRemote, era: str) -> None:
+        async with proxy_over_sse(remote, era=era) as session:
+            listed = (await session.list_tools()).tools
+        assert [tool.name for tool in listed] == [tool.name for tool in remote.tools]
+
+    async def test_forwards_tool_calls(self, remote: FakeRemote, era: str) -> None:
+        async with proxy_over_sse(remote, era=era) as session:
+            result = await session.call_tool("search_docs", {"query": "nova-3"})
+        assert remote.calls == [("search_docs", {"query": "nova-3"})]
+        assert result.content == [
+            types.TextContent(type="text", text="results for nova-3")
+        ]
+
+
+class TestSseAnswersThisMachineOnly:
+    """The SSE server has no authentication, so it must refuse other callers.
+
+    A web page can point a host name of its own at 127.0.0.1 and reach a local
+    server from the browser. Those requests name that host and that origin.
+    """
+
+    @staticmethod
+    def message_url() -> str:
+        # A session the server never opened: a request that gets past the
+        # Host and Origin checks is answered 404 by the session lookup.
+        return f"/messages?session_id={uuid.uuid4().hex}"
+
+    @pytest.mark.parametrize("host", ["127.0.0.1:8000", "localhost:9000", "[::1]:8000"])
+    async def test_accepts_the_names_of_this_machine_on_any_port(
+        self, remote: FakeRemote, host: str
     ) -> None:
-        mock_sse_server = AsyncMock()
-        with patch("deepgram_mcp.proxy._run_sse_server", mock_sse_server):
+        async with sse_http_client(remote) as client:
+            response = await client.post(
+                self.message_url(),
+                json={},
+                headers={"Host": host, "Origin": f"http://{host}"},
+            )
+        assert response.status_code == 404
+
+    @pytest.mark.parametrize(
+        "host", ["evil.example", "evil.example:8000", "192.168.1.20:8000"]
+    )
+    async def test_refuses_any_other_host_name(
+        self, remote: FakeRemote, host: str
+    ) -> None:
+        async with sse_http_client(remote) as client:
+            opened = await client.get("/sse", headers={"Host": host})
+            posted = await client.post(
+                self.message_url(), json={}, headers={"Host": host}
+            )
+        assert (opened.status_code, posted.status_code) == (421, 421)
+
+    @pytest.mark.parametrize(
+        "origin", ["https://evil.example", "http://evil.example:8000", "null"]
+    )
+    async def test_refuses_a_web_page_from_another_origin(
+        self, remote: FakeRemote, origin: str
+    ) -> None:
+        async with sse_http_client(remote) as client:
+            opened = await client.get("/sse", headers={"Origin": origin})
+            posted = await client.post(
+                self.message_url(), json={}, headers={"Origin": origin}
+            )
+        assert (opened.status_code, posted.status_code) == (403, 403)
+
+
+class TestRunProxy:
+    async def test_rejects_an_unknown_transport_before_connecting(self) -> None:
+        with pytest.raises(ValueError, match="websocket"):
             await run_proxy(
-                transport="sse",
+                transport="websocket",
                 host="127.0.0.1",
                 port=8000,
                 api_key="test-key",
-                base_url=DEFAULT_BASE_URL,
+                base_url="https://remote.invalid",
                 debug=False,
             )
-        mcp_stack["stdio_server"].assert_not_called()
 
-    async def test_sse_transport_calls_run_sse_server(
-        self, mcp_stack: dict[str, Any]
+
+class TestProgram:
+    """The installed program as a real process, with the remote on real HTTP."""
+
+    async def test_serves_tools_and_skills_over_stdio(
+        self, remote: FakeRemote, tmp_path: Path
     ) -> None:
-        mock_sse_server = AsyncMock()
-        with patch("deepgram_mcp.proxy._run_sse_server", mock_sse_server):
-            await run_proxy(
-                transport="sse",
-                host="10.0.0.1",
-                port=9090,
-                api_key="test-key",
-                base_url=DEFAULT_BASE_URL,
-                debug=False,
-            )
-        mock_sse_server.assert_awaited_once()
-        _, _, host, port = mock_sse_server.call_args.args
-        assert host == "10.0.0.1"
-        assert port == 9090
+        async with (
+            remote.serve_http() as base_url,
+            proxy_process_over_stdio(base_url, stderr=tmp_path / "stderr") as session,
+        ):
+            tools = (await session.list_tools()).tools
+            result = await session.call_tool("search_docs", {"query": "nova-3"})
+            skills = (await request(session, "skills/list"))["skills"]
+        assert [tool.name for tool in tools] == [tool.name for tool in remote.tools]
+        assert remote.calls == [("search_docs", {"query": "nova-3"})]
+        assert result.structured_content is not None
+        assert "skill://api/SKILL.md" in [skill["uri"] for skill in skills]
+        assert "[DEBUG]" not in (tmp_path / "stderr").read_text()
 
-    async def test_unknown_transport_does_nothing(
-        self, mcp_stack: dict[str, Any]
+    async def test_connects_to_the_remote_with_the_api_key(
+        self, remote: FakeRemote, tmp_path: Path
     ) -> None:
-        """Unknown transports silently no-op — validation is the caller's job."""
-        await run_proxy(
-            transport="websocket",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url=DEFAULT_BASE_URL,
-            debug=False,
-        )
-        mcp_stack["stdio_server"].assert_not_called()
-        mcp_stack["local"].run.assert_not_awaited()
+        async with remote.serve_http() as base_url:
+            # A trailing slash on the base URL does not double the one in the path.
+            async with proxy_process_over_stdio(
+                f"{base_url}/", "--debug", api_key="secret", stderr=tmp_path / "stderr"
+            ):
+                pass
+        assert remote.http_requests
+        for http_request in remote.http_requests:
+            assert http_request == {
+                "path": "/kapa/mcp",
+                "authorization": "Token secret",
+            }
+        stderr = (tmp_path / "stderr").read_text()
+        assert f"[DEBUG] Connecting to {base_url}/kapa/mcp\n" in stderr
+        assert "[DEBUG] Remote tools: ['search_docs'," in stderr
 
-    async def test_custom_base_url(self, mcp_stack: dict[str, Any]) -> None:
-        await run_proxy(
-            transport="stdio",
-            host="127.0.0.1",
-            port=8000,
-            api_key="test-key",
-            base_url="https://staging.api.deepgram.com",
-            debug=False,
-        )
-        mcp_stack["streamablehttp_client"].assert_called_once_with(
-            url="https://staging.api.deepgram.com/kapa/mcp",
-            headers={"Authorization": "Token test-key"},
-        )
-
-
-class TestRunSseServer:
-    async def test_binds_to_correct_host_and_port(self) -> None:
-        mock_uvicorn_server = AsyncMock()
-        mock_config_cls = MagicMock()
-
-        with (
-            patch("uvicorn.Server", return_value=mock_uvicorn_server),
-            patch("uvicorn.Config", mock_config_cls),
-            patch("mcp.server.sse.SseServerTransport"),
-            patch("starlette.applications.Starlette"),
-            patch("starlette.routing.Route"),
+    @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+    async def test_serves_over_sse_on_the_given_host_and_port(
+        self, remote: FakeRemote, tmp_path: Path, host: str
+    ) -> None:
+        """The IPv6 case is the one that fails if ``--host`` is ignored."""
+        if not can_listen_on(host):
+            pytest.skip(f"this machine cannot listen on {host}")
+        async with (
+            remote.serve_http() as base_url,
+            proxy_process_over_sse(
+                base_url, host=host, stderr=tmp_path / "stderr"
+            ) as session,
         ):
-            await _run_sse_server(
-                server=MagicMock(),
-                init_options=MagicMock(),
-                host="0.0.0.0",
-                port=3000,
-            )
-
-        _, config_kwargs = mock_config_cls.call_args
-        assert config_kwargs["host"] == "0.0.0.0"
-        assert config_kwargs["port"] == 3000
-
-    async def test_calls_uvicorn_serve(self) -> None:
-        mock_uvicorn_server = AsyncMock()
-
-        with (
-            patch("uvicorn.Server", return_value=mock_uvicorn_server),
-            patch("uvicorn.Config"),
-            patch("mcp.server.sse.SseServerTransport"),
-            patch("starlette.applications.Starlette"),
-            patch("starlette.routing.Route"),
-        ):
-            await _run_sse_server(
-                server=MagicMock(),
-                init_options=MagicMock(),
-                host="127.0.0.1",
-                port=8000,
-            )
-
-        mock_uvicorn_server.serve.assert_awaited_once()
-
-    async def test_log_level_is_warning(self) -> None:
-        mock_config_cls = MagicMock()
-        mock_server_instance = AsyncMock()
-        mock_server_cls = MagicMock(return_value=mock_server_instance)
-
-        with (
-            patch("uvicorn.Server", mock_server_cls),
-            patch("uvicorn.Config", mock_config_cls),
-            patch("mcp.server.sse.SseServerTransport"),
-            patch("starlette.applications.Starlette"),
-            patch("starlette.routing.Route"),
-        ):
-            await _run_sse_server(
-                server=MagicMock(),
-                init_options=MagicMock(),
-                host="127.0.0.1",
-                port=8000,
-            )
-
-        _, config_kwargs = mock_config_cls.call_args
-        assert config_kwargs["log_level"] == "warning"
-
-    async def test_creates_sse_transport_with_messages_path(self) -> None:
-        mock_sse_cls = MagicMock()
-        mock_server_instance = AsyncMock()
-        mock_server_cls = MagicMock(return_value=mock_server_instance)
-
-        with (
-            patch("uvicorn.Server", mock_server_cls),
-            patch("uvicorn.Config"),
-            patch("mcp.server.sse.SseServerTransport", mock_sse_cls),
-            patch("starlette.applications.Starlette"),
-            patch("starlette.routing.Route"),
-        ):
-            await _run_sse_server(
-                server=MagicMock(),
-                init_options=MagicMock(),
-                host="127.0.0.1",
-                port=8000,
-            )
-
-        mock_sse_cls.assert_called_once_with("/messages")
+            tools = (await session.list_tools()).tools
+            result = await session.call_tool("search_docs", {"query": "nova-3"})
+        assert [tool.name for tool in tools] == [tool.name for tool in remote.tools]
+        assert remote.calls == [("search_docs", {"query": "nova-3"})]
+        assert result.is_error is False
