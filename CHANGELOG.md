@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/deepgram/mcp/compare/v0.1.1...v0.1.2) (2026-12-16)
+
+
+### Features
+
+* serve Deepgram's agent skills over the MCP Skills extension ([#16](https://github.com/deepgram/mcp/issues/16)) ([561b987](https://github.com/deepgram/mcp/commit/561b9872301d9fb0ce67815c69c31b8c831b239d))
+
 ## [0.1.1](https://github.com/deepgram/mcp/compare/v0.1.0...v0.1.1) (2026-04-04)
 
 
